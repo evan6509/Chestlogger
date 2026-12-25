@@ -76,6 +76,32 @@ public final class CommandAuditGameTests {
     }
 
     @GameTest
+    public void countChangesReuseKeysWithoutMergingDistinctVariants(GameTestHelper helper) {
+        var cache = new InventorySnapshot.Cache();
+        var first = new ItemStack(Items.DIAMOND, 8);
+        var second = new ItemStack(Items.DIAMOND, 5);
+        var slots = List.of(first, second);
+        var original = cache.contents(slots);
+        var key = original.keySet().iterator().next();
+        second.shrink(2);
+        var reduced = cache.contents(slots);
+        helper.assertTrue(reduced.keySet().iterator().next() == key && original.get(key) == 13
+                && reduced.get(key) == 11, "Count changes reuse keys and keep prior totals intact");
+
+        first.grow(1);
+        second.set(DataComponents.CUSTOM_NAME, Component.literal("Separate variant"));
+        var split = cache.contents(slots);
+        helper.assertTrue(split.size() == 2 && split.get(key) == 9 && split.equals(InventorySnapshot.contents(slots)),
+                "A later slot's component change is detected even when the first slot changed count");
+        second.setCount(0);
+        helper.assertTrue(cache.contents(slots).equals(Map.of(key, 9)), "Empty slots drop their keys");
+        second.setCount(4);
+        second.remove(DataComponents.CUSTOM_NAME);
+        helper.assertTrue(cache.contents(slots).equals(original), "Refilled stacks merge with the matching variant");
+        helper.succeed();
+    }
+
+    @GameTest
     public void modCommandsKeepSameCountComponentAndItemChanges(GameTestHelper helper) throws IOException {
         BlockPos pos = new BlockPos(2, 1, 2);
         helper.setBlock(pos, Blocks.CHEST);

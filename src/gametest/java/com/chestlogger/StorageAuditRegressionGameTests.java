@@ -127,7 +127,7 @@ public final class StorageAuditRegressionGameTests {
         chest.setLootTable(BuiltInLootTables.SIMPLE_DUNGEON);
         try (var state = new AuditState()) {
             // Failed initialization leaves no logger or tracked owners.
-            state.log.set(null, null);
+            state.useLog(null);
             StorageAudit.clear();
             chest.unpackLootTable(null);
             helper.assertTrue(chest.getLootTable() == null && !chest.isEmpty(), "Vanilla actually generated loot");
@@ -145,7 +145,7 @@ public final class StorageAuditRegressionGameTests {
         chest.setItem(0, new ItemStack(Items.DIAMOND, 8));
         try (var state = new AuditState()) {
             StorageAudit.acknowledge(Storage.block(chest));
-            state.log.set(null, null);
+            state.useLog(null);
             var closeLog = ChestLoggerCsv.class.getDeclaredMethod("closeLog");
             closeLog.setAccessible(true);
             closeLog.invoke(null);
@@ -177,7 +177,7 @@ public final class StorageAuditRegressionGameTests {
             // A closed writer deterministically exercises the production IOException path.
             var failedLog = new CsvFile(path);
             failedLog.close();
-            state.log.set(null, failedLog);
+            state.useLog(failedLog);
             if (scoped) {
                 try (var ignored = StorageAudit.scope(null, "COMMAND", storage)) {
                     chest.getItem(0).shrink(1);
@@ -211,6 +211,10 @@ public final class StorageAuditRegressionGameTests {
                 if (value instanceof Map<?, ?> map) maps.put((Map<Object, Object>) map, new LinkedHashMap<>((Map<Object, Object>) map));
                 else if (value instanceof Collection<?> collection) collections.put((Collection<Object>) collection, new ArrayList<>(collection));
             }
+        }
+
+        void useLog(CsvFile file) throws IllegalAccessException {
+            log.set(null, file);
         }
 
         private void assertEmpty(GameTestHelper helper, String operation) {

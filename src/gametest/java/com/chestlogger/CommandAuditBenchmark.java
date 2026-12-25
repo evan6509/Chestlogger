@@ -1,5 +1,6 @@
 package com.chestlogger;
 
+import com.chestlogger.csv.CsvFile;
 import com.sun.management.ThreadMXBean;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
@@ -16,8 +17,12 @@ import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 
+import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
+import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -53,27 +58,37 @@ public final class CommandAuditBenchmark {
             summary = summaries;
             raw.println("phase,workload,inventories,round,sample,elapsed_ns,allocated_bytes,gc_count,gc_ms");
             summary.println("phase,workload,inventories,samples,p50_ms,p95_ms,p99_ms,mean_ms,mean_bytes,gc_count,gc_ms");
+            boolean mutations = Boolean.getBoolean("chestlogger.benchmarkMutations");
             Files.writeString(output.resolve("environment.txt"), "java=" + System.getProperty("java.runtime.version")
                     + "\nvm=" + System.getProperty("java.vm.name") + "\nos=" + System.getProperty("os.name")
                     + " " + System.getProperty("os.version") + " " + System.getProperty("os.arch")
                     + "\nprocessors=" + Runtime.getRuntime().availableProcessors()
                     + "\nargs=" + ManagementFactory.getRuntimeMXBean().getInputArguments()
                     + "\nrounds=" + ROUNDS + " samples_per_round=" + SAMPLES
-                    + "\ncommand=Commands.performCommand(preparsed chestlogger info, suppressed output)"
+                    + (mutations ? "\nmutation=toggle first stack count by one, then END_SERVER_TICK; plain=7 ordinary stacks"
+                            : "\ncommand=Commands.performCommand(preparsed chestlogger info, suppressed output)")
                     + "\nrepresentative=7/27 slots; 4 ordinary + 3 rich; stress=27/27 rich with nested containers\n");
             StorageAudit.clear();
+            if (mutations) {
+                Path log = Files.createTempFile(output, "mutations-", ".csv");
+                try (var file = new CsvFile(log)) {
+                    state.useLog(file);
+                    for (String workload : List.of("plain", "representative", "stress")) {
+                        measureMutations(helper, tick, workload, log);
+                    }
+                } finally {
+                    Files.deleteIfExists(log);
+                }
+                helper.succeed();
+                return;
+            }
             warm(command);
             measure("control", "empty", 0, command);
             for (String workload : List.of("representative", "stress")) {
                 for (int count : new int[]{100, 1000, 5000}) {
                     StorageAudit.clear();
                     for (int index = 0; index < count; index++) {
-                        // Real vanilla inventory and adapters, detached from chunk ticking/terrain.
-                        var chest = new ChestBlockEntity(new BlockPos(index, 64, 0), Blocks.CHEST.defaultBlockState());
-                        int occupied = workload.equals("stress") ? 27 : 7;
-                        for (int slot = 0; slot < occupied; slot++) chest.setItem(slot, stack(index, slot, workload));
-                        chest.setLevel(helper.getLevel());
-                        StorageAudit.acknowledge(Storage.block(chest));
+                        trackChest(helper, index, workload);
                     }
                     System.out.println("COMMAND_BENCH starting " + workload + " inventories=" + count);
                     warm(command);
@@ -88,6 +103,50 @@ public final class CommandAuditBenchmark {
             StorageAudit.clear();
         }
         helper.succeed();
+    }
+
+    // Real vanilla inventory and adapters, detached from chunk ticking/terrain.
+    private static ChestBlockEntity trackChest(GameTestHelper helper, int index, String workload) {
+        var chest = new ChestBlockEntity(new BlockPos(index, 64, 0), Blocks.CHEST.defaultBlockState());
+        int occupied = workload.equals("stress") ? 27 : 7;
+        for (int slot = 0; slot < occupied; slot++) {
+            chest.setItem(slot, stack(index, workload.equals("plain") ? slot % 4 : slot, workload));
+        }
+        chest.setLevel(helper.getLevel());
+        StorageAudit.acknowledge(Storage.block(chest));
+        return chest;
+    }
+
+    private void measureMutations(GameTestHelper helper, Runnable tick, String workload, Path path) throws IOException {
+        StorageAudit.clear();
+        var targets = new ArrayList<ItemStack>();
+        for (int index = 0; index < 16; index++) {
+            targets.add(trackChest(helper, index, workload).getItem(0));
+        }
+        int initial = targets.getFirst().getCount();
+        Runnable mutate = () -> {
+            for (var target : targets) target.setCount(target.getCount() == initial ? initial + 1 : initial);
+            tick.run();
+        };
+        warm(mutate);
+        // Start measurement at the original count, regardless of the number of warmup iterations.
+        if (targets.getFirst().getCount() != initial) mutate.run();
+        long offset = Files.size(path);
+        measure("mutation", workload, targets.size(), mutate);
+        // The fixture has no embedded newlines. Verify actual flushed events outside the timer.
+        try (var channel = Files.newByteChannel(path)) {
+            channel.position(offset);
+            var reader = new BufferedReader(Channels.newReader(channel, StandardCharsets.UTF_8));
+            for (int i = 0; i < ROUNDS * SAMPLES; i++) {
+                String action = i % 2 == 0 ? "STORAGE_ADD" : "STORAGE_REMOVE";
+                for (int j = 0; j < targets.size(); j++) {
+                    String line = reader.readLine();
+                    helper.assertTrue(line != null && line.contains("," + action + ",minecraft:diamond,"),
+                            "Expected one logged diamond change per chest");
+                }
+            }
+            helper.assertTrue(reader.readLine() == null, "Unexpected extra mutation rows");
+        }
     }
 
     private static ItemStack stack(int inventory, int slot, String workload) {

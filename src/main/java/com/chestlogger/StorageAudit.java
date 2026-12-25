@@ -1,5 +1,6 @@
 package com.chestlogger;
 
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerBlockEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
@@ -16,7 +17,8 @@ import java.util.Map;
 
 /** Audit only loaded inventories. Known operations acknowledge their changes to avoid duplicate totals. */
 public final class StorageAudit {
-    private static final Map<Object, Storage> stores = new IdentityHashMap<>();
+    // Scan in load order for locality while retaining identity-based owner lookups.
+    private static final Map<Object, Storage> stores = new Reference2ObjectLinkedOpenHashMap<>();
     private static final Map<Container, Storage> inventories = new IdentityHashMap<>();
     private static final Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> last = new LinkedHashMap<>();
     private static final java.util.Set<Object> destroyedOwners = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
@@ -87,7 +89,9 @@ public final class StorageAudit {
             active.before.putIfAbsent(storage, last.getOrDefault(storage, contents));
             return contents;
         }
-        ChestLoggerCsv.auditChanges(null, storage, last.get(storage), contents, "STORAGE_");
+        var previous = last.get(storage);
+        if (previous == contents) return contents;
+        ChestLoggerCsv.auditChanges(null, storage, previous, contents, "STORAGE_");
         if (ChestLoggerCsv.isLogging()) last.put(storage, contents);
         return contents;
     }
@@ -137,7 +141,8 @@ public final class StorageAudit {
                 parent.before.put(storage, contents);
             }
             if (contents != null) before.put(storage, contents);
-            attributed.add(storage);
+            // Command scopes already attribute every tracked storage to their actor.
+            if (!cause.equals("COMMAND")) attributed.add(storage);
         }
         @Override public void close() {
             active = parent;
@@ -151,7 +156,7 @@ public final class StorageAudit {
             }
         }
         private void flush(Storage storage, Map<InventorySnapshot.ItemKey, Integer> before, Map<InventorySnapshot.ItemKey, Integer> after) {
-            boolean known = attributed.contains(storage) || cause.equals("COMMAND");
+            boolean known = cause.equals("COMMAND") || attributed.contains(storage);
             ChestLoggerCsv.auditChanges(known ? actor : null, storage, before, after,
                     known ? cause.equals("COMMAND") ? "COMMAND_" : "" : "STORAGE_");
         }
