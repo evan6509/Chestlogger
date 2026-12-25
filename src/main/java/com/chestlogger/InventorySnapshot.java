@@ -15,8 +15,13 @@ public final class InventorySnapshot {
     /** A private, count-normalized copy keeps component changes distinct and keys immutable. */
     public static final class ItemKey {
         private final ItemStack stack;
+        private final int hash;
 
-        public ItemKey(ItemStack stack) { this.stack = stack.copyWithCount(1); }
+        public ItemKey(ItemStack stack) {
+            this.stack = stack.copyWithCount(1);
+            // The private copy is immutable. Snapshot merges and diffs can share one component hash.
+            this.hash = ItemStack.hashItemAndComponents(this.stack);
+        }
         public ItemStack stack() { return stack.copy(); }
 
         @Override
@@ -25,7 +30,7 @@ public final class InventorySnapshot {
         }
 
         @Override
-        public int hashCode() { return ItemStack.hashItemAndComponents(stack); }
+        public int hashCode() { return hash; }
     }
 
     private InventorySnapshot() { }
@@ -35,6 +40,7 @@ public final class InventorySnapshot {
         private int[] counts;
         private ItemStack[] stacks;
         private Object[] patches;
+        private ItemKey[] keys;
         private Map<ItemKey, Integer> totals = Map.of();
 
         public Map<ItemKey, Integer> contents(Iterable<ItemStack> inventory) {
@@ -58,18 +64,27 @@ public final class InventorySnapshot {
             // Keep that patch identity as an exact token: native component mutators must
             // replace it before writing. Count is captured separately; a different stack
             // always rebuilds (its item and component prototype may differ).
-            var updated = Collections.unmodifiableMap(InventorySnapshot.contents(current));
+            var updated = new LinkedHashMap<ItemKey, Integer>();
             var nextStacks = current.toArray(ItemStack[]::new);
             var nextCounts = new int[nextStacks.length];
             var nextPatches = new Object[nextStacks.length];
+            var nextKeys = new ItemKey[nextStacks.length];
             for (int i = 0; i < nextStacks.length; i++) {
-                nextCounts[i] = nextStacks[i].getCount();
-                if (nextCounts[i] != 0) nextPatches[i] = patch(nextStacks[i]);
+                var stack = nextStacks[i];
+                if (stack.isEmpty()) continue;
+                nextCounts[i] = stack.getCount();
+                nextPatches[i] = patch(stack);
+                // Counts do not affect normalized keys. Reuse only the same stack and patch.
+                var key = i < size && keys[i] != null && stack == stacks[i] && nextPatches[i] == patches[i]
+                        ? keys[i] : new ItemKey(stack);
+                nextKeys[i] = key;
+                updated.merge(key, nextCounts[i], Integer::sum);
             }
             stacks = nextStacks;
             counts = nextCounts;
             patches = nextPatches;
-            totals = updated;
+            keys = nextKeys;
+            totals = Collections.unmodifiableMap(updated);
             return totals;
         }
 

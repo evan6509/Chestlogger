@@ -89,6 +89,7 @@ loom {
             source sourceSets.gametest
             vmArgs '-Dfabric-api.gametest', '-Dfabric-api.gametest.filter=chestlogger_csv_tests:command_audit_benchmark_*',
                     '-Dchestlogger.commandBenchmark=true', '-Xms1G', '-Xmx2G', '-XX:+UseG1GC'
+            vmArg "-Dchestlogger.benchmarkMutations=${providers.gradleProperty('benchmarkMutations').getOrElse('false')}"
             vmArg "-Dchestlogger.benchmarkOutput=${file(providers.gradleProperty('benchmarkOutput').getOrElse('build/command-benchmark')).absolutePath}"
             runDir "build/${target}/command-benchmark-server"
         }

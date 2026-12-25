@@ -243,3 +243,54 @@ python3 scripts/verify_mod_jar.py
 
 The full GameTest suite passed 45/45, Python passed 21/21, and the standalone CSV
 suite and installable JAR verification passed. Timing checks remain opt-in.
+
+## Logging changes to stack counts
+
+A separate opt-in workload measures the end-of-tick audit when every tracked
+chest changes. Run it on Java 25 with the same server and heap settings as above.
+
+```sh
+./gradlew --max-workers=1 runCommandBenchmark -PbenchmarkMutations=true \
+  -PbenchmarkOutput=build/mutation-benchmark
+```
+
+Each sample changes the first stack by one item in each of 16 chests, alternating
+between adding and removing, then invokes the Fabric end-of-tick event. Timing
+includes snapshot creation, diffing, item serialization and 16 flushed CSV
+writes. After timing, the harness checks the sequence of actions and item IDs
+in all 9,600 measured rows per workload. It deletes the temporary log and leaves
+the samples, summary and JVM settings in the output directory.
+
+Previously, changing one count rebuilt every populated slot's normalized key
+and repeatedly hashed its components. The cache now retains one key reference
+per slot, including separate keys for duplicate stacks. It reuses a key only
+when both the stack and its copy-on-write patch are identical. Each immutable
+key computes its hash once. Exact item and component equality still resolves
+hash collisions. Every changed snapshot rebuilds totals in slot order.
+
+Full scans now visit storage in load order using an identity-keyed map. This
+can change the relative order of CSV rows for separate inventories observed
+in the same scan. Unchanged observations outside an active scope skip writing
+the same totals back to the baseline map. Commands already attribute all stores
+to the command actor, so they skip the per-target attribution set.
+
+The final comparison used Minecraft 26.2 on the i5-9400F with Temurin
+25.0.4.1+1. Both JVMs used the same harness, warmup and 600 samples per case.
+For the baseline, use `InventorySnapshot.java` and `StorageAudit.java` from
+`fd6ef9b` in a disposable copy. Use separate output directories.
+
+| Chest contents | Before p50 (ms) | After p50 (ms) | Speedup | Mean bytes allocated per sample, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 7 ordinary stacks, 4 item types | 0.204 | 0.147 | 1.39× | 168,578 → 131,458 |
+| 4 ordinary and 3 rich stacks | 0.370 | 0.146 | 2.54× | 458,111 → 135,297 |
+| 27 rich stacks with nested items | 2.312 | 0.448 | 5.16× | 3,185,771 → 619,896 |
+
+Speedups use unrounded medians. This measures count changes on existing stack
+objects. Frequent replacements or component edits require fresh keys for those
+slots. The figures exclude world simulation and other server work.
+
+The separate unchanged-inventory command benchmark passed all budgets on the
+final build. At 1,000 mixed chests, command p99 rose from 0.440 to 0.497 ms
+and mean allocation fell from 124,640 to 76,223 bytes. At 5,000 full rich
+chests, command p99 was 9.187 ms before and 9.088 ms after. The count-change
+speedups do not extend to commands that leave every inventory unchanged.
