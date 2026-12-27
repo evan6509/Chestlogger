@@ -79,20 +79,26 @@ public final class ChestLoggerCsv implements ModInitializer {
     public static void changed(ServerPlayer player,
             Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
         if (log == null || before.isEmpty()) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
-        List<List<CsvCell>> rows = new ArrayList<>();
+        ZonedDateTime time = null;
+        String eventId = null;
+        List<List<CsvCell>> rows = null;
         for (var entry : before.entrySet()) {
             var container = entry.getKey();
             var after = container.contents();
             if (after == null) continue;
             for (var change : InventoryDiff.between(entry.getValue(), after)) {
+                if (rows == null) {
+                    time = ZonedDateTime.now();
+                    eventId = UUID.randomUUID().toString();
+                    rows = new ArrayList<>();
+                }
                 rows.add(row(player, container, eventId, time, change.delta() > 0 ? "ADD" : "REMOVE",
                         change.item().stack(), change.delta(), null));
             }
+            // A failed append disables logging and clears all acknowledged state.
+            StorageAudit.acknowledgeMenu(container, after);
         }
-        write(rows);
-        before.keySet().forEach(StorageAudit::acknowledge);
+        if (rows != null) write(rows);
     }
 
     public static void placed(BlockPlaceContext context) {

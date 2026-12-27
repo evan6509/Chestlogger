@@ -103,10 +103,14 @@ public final class InventorySnapshot {
     }
 
     public static Map<Storage, Map<ItemKey, Integer>> capture(AbstractContainerMenu menu, ServerPlayer player) {
-        Map<Storage, Map<ItemKey, Integer>> result = new LinkedHashMap<>();
-        for (var container : Containers.inMenu(menu, player)) {
-            StorageAudit.observe(container);
-            var contents = container.contents();
+        if (!ChestLoggerCsv.isLogging()) return Map.of();
+        var containers = Containers.inMenu(menu, player);
+        if (containers.isEmpty()) return Map.of();
+
+        Map<Storage, Map<ItemKey, Integer>> result = LinkedHashMap.newLinkedHashMap(containers.size());
+        for (var container : containers) {
+            var contents = StorageAudit.beforeMenu(container);
+            if (!ChestLoggerCsv.isLogging()) return Map.of();
             if (contents != null) result.put(container, contents);
         }
         return result;

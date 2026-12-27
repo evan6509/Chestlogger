@@ -70,6 +70,20 @@ public final class StorageAudit {
         var contents = storage.contents();
         if (contents != null) last.put(storage, contents);
     }
+    static Map<InventorySnapshot.ItemKey, Integer> beforeMenu(Storage storage) {
+        // Settling pending automation already reads the full inventory. A nested action
+        // under suspension still needs its own snapshot without observing the outer one.
+        var observed = suspended == 0 ? observeNow(storage) : null;
+        return observed != null ? observed : storage.contents();
+    }
+
+    static void acknowledgeMenu(Storage storage, Map<InventorySnapshot.ItemKey, Integer> after) {
+        if (!ChestLoggerCsv.isLogging() || !stores.containsKey(storage.owner)) return;
+        // Entity snapshots follow the current inventory, even if a horse resized mid-click.
+        if (storage.owner instanceof Entity entity) storage = track(Storage.entity(entity));
+        if (storage != null) last.put(storage, after);
+    }
+
     public static void observe(Storage storage) {
         if (suspended > 0) return;
         observeNow(storage);
