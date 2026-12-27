@@ -1,5 +1,6 @@
 package com.chestlogger;
 
+import com.chestlogger.csv.InventoryDiff;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -98,6 +99,97 @@ public final class CommandAuditGameTests {
         second.setCount(4);
         second.remove(DataComponents.CUSTOM_NAME);
         helper.assertTrue(cache.contents(slots).equals(original), "Refilled stacks merge with the matching variant");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void nativeCopiesReuseKeysButIndependentComponentsStaySeparate(GameTestHelper helper) {
+        var cache = new InventorySnapshot.Cache();
+        var original = new ItemStack(Items.DIAMOND, 8);
+        var originalName = Component.literal("Stored");
+        original.set(DataComponents.CUSTOM_NAME, originalName);
+        var before = cache.contents(List.of(original));
+        var key = before.keySet().iterator().next();
+        var copy = original.copy();
+        helper.assertTrue(cache.contents(List.of(copy)) == before, "An exact native copy reuses immutable totals");
+        var reduced = copy.copyWithCount(5);
+        var after = cache.contents(List.of(reduced));
+        helper.assertTrue(after.keySet().iterator().next() == key && after.get(key) == 5 && before.get(key) == 8,
+                "A count-only replacement reuses its normalized key and preserves earlier totals");
+        reduced.remove(DataComponents.CUSTOM_NAME);
+        helper.assertTrue(!cache.contents(List.of(reduced)).containsKey(key) && key.stack().getCustomName() != null,
+                "A later silent edit detaches from the shared patch");
+
+        var independent = new ItemStack(Items.DIAMOND, 8);
+        independent.set(DataComponents.CUSTOM_NAME, Component.literal("Stored"));
+        cache.contents(List.of(original));
+        var replacement = cache.contents(List.of(independent));
+        helper.assertTrue(replacement.equals(before), "Equal replacements keep the same logical totals");
+        originalName.append(" changed");
+        helper.assertTrue(Component.literal("Stored").equals(replacement.keySet().iterator().next().stack().getCustomName()),
+                "An equal independent stack keeps its own component values");
+        independent.set(DataComponents.CUSTOM_NAME, Component.literal("Edited"));
+        helper.assertTrue(!cache.contents(List.of(independent)).equals(replacement),
+                "An independent replacement remains protected against silent component edits");
+        var emerald = independent.transmuteCopy(Items.EMERALD);
+        helper.assertTrue(cache.contents(List.of(emerald)).equals(InventorySnapshot.contents(List.of(emerald))),
+                "A shared patch cannot hide a different item");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void countChangesRegroupDuplicatesAfterInPlaceNameEdits(GameTestHelper helper) {
+        for (int edited = 0; edited < 2; edited++) {
+            var cache = new InventorySnapshot.Cache();
+            var slots = List.of(new ItemStack(Items.DIAMOND, 5), new ItemStack(Items.DIAMOND, 2));
+            var names = List.of(Component.literal("Stored"), Component.literal("Stored"));
+            for (int i = 0; i < 2; i++) slots.get(i).set(DataComponents.CUSTOM_NAME, names.get(i));
+            helper.assertTrue(cache.contents(slots).size() == 1, "Equal independent stacks initially merge");
+
+            // A mod can mutate a component directly without going through ItemStack.set.
+            names.get(edited).append(" changed");
+            slots.get(1).shrink(1);
+            var split = cache.contents(slots);
+            helper.assertTrue(List.copyOf(split.values()).equals(List.of(5, 1))
+                            && InventorySnapshot.contents(slots).equals(split),
+                    "A count change rebuilds both groups with the current names, counts and hashes");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void duplicateCountChangesPreserveSnapshotAndDiffOrder(GameTestHelper helper) {
+        var cache = new InventorySnapshot.Cache();
+        var first = new ItemStack(Items.DIAMOND, 5);
+        var second = new ItemStack(Items.DIAMOND, 2);
+        var iron = new ItemStack(Items.IRON_INGOT, 4);
+        first.set(DataComponents.CUSTOM_NAME, Component.literal("Stored"));
+        second.set(DataComponents.CUSTOM_NAME, Component.literal("Stored"));
+        var slots = List.of(first, iron, second);
+        var before = cache.contents(slots);
+        var keys = List.copyOf(before.keySet());
+        first.grow(4);
+        second.shrink(1);
+        iron.shrink(1);
+        var changed = cache.contents(slots);
+        helper.assertTrue(List.copyOf(before.values()).equals(List.of(7, 4))
+                        && List.copyOf(changed.values()).equals(List.of(10, 3))
+                        && List.copyOf(changed.keySet()).equals(keys),
+                "Counts combine across duplicate slots without modifying old snapshots");
+        first.setCount(0);
+        var reordered = cache.contents(slots);
+        helper.assertTrue(List.copyOf(reordered.keySet()).equals(List.of(keys.getLast(), keys.getFirst()))
+                        && reordered.get(keys.getFirst()) == 1,
+                "Removing the first duplicate restores current slot order");
+
+        var next = InventorySnapshot.contents(List.of(new ItemStack(Items.EMERALD, 2),
+                new ItemStack(Items.IRON_INGOT, 1), new ItemStack(Items.GOLD_INGOT, 3)));
+        var additions = List.copyOf(next.keySet());
+        var diff = InventoryDiff.between(changed, next);
+        helper.assertTrue(diff.equals(List.of(new InventoryDiff.Change<>(keys.getFirst(), -10),
+                        new InventoryDiff.Change<>(keys.getLast(), -2), new InventoryDiff.Change<>(additions.getFirst(), 2),
+                        new InventoryDiff.Change<>(additions.getLast(), 3))) && diff.get(1).item() == keys.getLast(),
+                "Changes use original keys in before order followed by new keys in after order");
         helper.succeed();
     }
 
