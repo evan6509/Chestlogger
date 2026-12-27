@@ -96,6 +96,13 @@ public final class StorageAudit {
         return contents;
     }
     public static void observe(Object owner) {
+        // setChanged needs only the first baseline. Scope.prepare still reads fresh totals
+        // for nested scopes, and a separate owner may have replaced its inventory.
+        if (active != null && owner instanceof Container container) {
+            if (owner instanceof BlockEntity block && (block.getLevel() == null || block.getLevel().isClientSide())) return;
+            var tracked = find(container);
+            if (tracked != null && tracked.owner == owner && active.before.containsKey(tracked)) return;
+        }
         if (owner instanceof BlockEntity entity) observe(Storage.block(entity));
         else if (owner instanceof Container container) observe(find(container));
     }

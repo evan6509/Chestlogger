@@ -10,6 +10,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
 import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 
@@ -27,6 +28,46 @@ import java.util.Map;
 import static com.chestlogger.ContainerGameTests.*;
 
 public final class StorageAuditRegressionGameTests {
+    @GameTest
+    public void repeatedWritesReadOnlyAtScopeBoundaries(GameTestHelper helper) throws IOException {
+        var pos = helper.absolutePos(new BlockPos(2, 1, 2));
+        var chest = new ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState()) {
+            int reads;
+            @Override public ItemStack getItem(int slot) { reads++; return super.getItem(slot); }
+        };
+        chest.setItem(0, new ItemStack(Items.DIAMOND, 10));
+        chest.setLevel(helper.getLevel());
+        var storage = Storage.block(chest);
+        StorageAudit.acknowledge(storage);
+        try {
+            int start = allRecords(helper).size();
+            chest.getItem(0).shrink(2); // Pending automation precedes the command.
+            try (var outer = StorageAudit.scope(null, "COMMAND", storage)) {
+                chest.reads = 0;
+                for (int i = 1; i <= 4; i++) chest.setItem(i, new ItemStack(Items.DIAMOND, 2));
+                helper.assertTrue(chest.reads == 0, "Repeated setChanged notifications need no intermediate snapshots");
+                chest.getItem(0).shrink(1); // Silent edit before the nested boundary.
+                try (var inner = StorageAudit.scope(null, "INTERACTION", storage)) {
+                    chest.setItem(0, new ItemStack(Items.DIAMOND, 4));
+                    chest.setItem(0, new ItemStack(Items.DIAMOND, 2));
+                }
+                chest.getItem(0).grow(3);
+            }
+            StorageAudit.observe(storage);
+            var rows = allRecords(helper);
+            var changes = at(rows.subList(start, rows.size()), pos);
+            helper.assertTrue(changes.stream().map(r -> r.get("action")).toList().equals(
+                    List.of("STORAGE_REMOVE", "COMMAND_ADD", "REMOVE", "COMMAND_ADD")),
+                    "Pending, outer, nested and resumed changes are logged once in order");
+            helper.assertTrue(changes.stream().allMatch(r -> r.get("item_id").equals("minecraft:diamond"))
+                    && changes.stream().map(r -> r.get("quantity_delta")).toList().equals(List.of("-2", "7", "-5", "3")),
+                    "Each boundary includes all notified and silent edits since the previous one");
+        } finally {
+            StorageAudit.forget(storage);
+        }
+        helper.succeed();
+    }
+
     @GameTest
     public void hopperPullPreservesPendingChangesAtBothEndpoints(GameTestHelper helper) throws IOException {
         BlockPos pos = new BlockPos(2, 2, 2);
