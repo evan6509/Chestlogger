@@ -138,6 +138,30 @@ public final class CommandAuditGameTests {
     }
 
     @GameTest
+    public void nativeCopyRefreshesHashAfterInPlaceNameEdit(GameTestHelper helper) {
+        var cache = new InventorySnapshot.Cache();
+        var original = new ItemStack(Items.DIAMOND, 8);
+        var name = Component.literal("Stored");
+        original.set(DataComponents.CUSTOM_NAME, name);
+        cache.contents(List.of(original));
+
+        // The cached stack and the native copy share the name, even after a direct edit.
+        name.append(" changed");
+        var copy = original.copy();
+        var copied = cache.contents(List.of(copy));
+        var freshKey = new InventorySnapshot.ItemKey(copy);
+        helper.assertTrue(Integer.valueOf(8).equals(copied.get(freshKey)),
+                "A fresh key must find the native copy after its name changed in place");
+
+        var independent = new ItemStack(Items.DIAMOND, 8);
+        independent.set(DataComponents.CUSTOM_NAME, Component.literal("Stored").append(" changed"));
+        var replaced = cache.contents(List.of(independent));
+        helper.assertTrue(InventoryDiff.between(copied, replaced).isEmpty(),
+                "An independently equal replacement must not log a removal and addition");
+        helper.succeed();
+    }
+
+    @GameTest
     public void countChangesRegroupDuplicatesAfterInPlaceNameEdits(GameTestHelper helper) {
         for (int edited = 0; edited < 2; edited++) {
             var cache = new InventorySnapshot.Cache();

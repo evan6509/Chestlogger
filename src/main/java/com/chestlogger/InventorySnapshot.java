@@ -20,7 +20,7 @@ public final class InventorySnapshot {
 
         public ItemKey(ItemStack stack) {
             this.stack = stack.copyWithCount(1);
-            // The private copy is immutable. Snapshot merges and diffs can share one component hash.
+            // Native component writes detach from this copy. Cache its hash for merges and diffs.
             this.hash = ItemStack.hashItemAndComponents(this.stack);
         }
         public ItemStack stack() { return stack.copy(); }
@@ -118,9 +118,10 @@ public final class InventorySnapshot {
             if (key == null || patch != patches[slot]) return new ItemKey(stack);
             if (stack == stacks[slot]) return key;
 
-            // Native copies share a patch. Copy the replacement to arm copy-on-write for later
-            // silent edits, and check the item and prototype too (even empty patches can be shared).
-            return ItemStack.isSameItemSameComponents(stack.copy(), key.stack) ? key : new ItemKey(stack);
+            // A direct edit to a shared component can leave the keys equal but the old hash stale.
+            // Normalizing the replacement also arms copy-on-write for later native edits.
+            var replacement = new ItemKey(stack);
+            return key.hashCode() == replacement.hashCode() && key.equals(replacement) ? key : replacement;
         }
 
         private static Object patch(ItemStack stack) {
