@@ -9,7 +9,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
-import java.util.stream.Collectors;
 
 /** One append-only UTF-8 file, flushed after every player action or hopper transfer. */
 public final class CsvFile implements Closeable {
@@ -58,6 +57,8 @@ public final class CsvFile implements Closeable {
         }
     }
 
+    private static final int READ_BUFFER_SIZE = 64 * 1024;
+
     private enum FieldState { START, UNQUOTED, QUOTED, CLOSED }
 
     /** Validate once on startup, keeping memory bounded even for a large log. */
@@ -67,7 +68,7 @@ public final class CsvFile implements Closeable {
         long record = 2;
         boolean recordStarted = false;
         boolean expectLineFeed = false;
-        char[] buffer = new char[64 * 1024];
+        char[] buffer = new char[READ_BUFFER_SIZE];
         int length;
         while ((length = reader.read(buffer)) != -1) {
             for (int i = 0; i < length; i++) {
@@ -105,6 +106,8 @@ public final class CsvFile implements Closeable {
                 } else {
                     if (state == FieldState.CLOSED) throw malformed(path, record, "text after a closing quote");
                     state = FieldState.UNQUOTED;
+                    // A quote, comma, CR or LF can never be greater than comma.
+                    while (i + 1 < length && buffer[i + 1] > ',') i++;
                 }
             }
         }
@@ -120,14 +123,23 @@ public final class CsvFile implements Closeable {
                  var output = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 reader.readLine();
                 output.write("\uFEFF" + HEADER + "\r\n");
+                char[] buffer = new char[READ_BUFFER_SIZE];
+                char[] suffix = ",,,\r\n".toCharArray();
+                // Carry quote state across reads. Escaped quotes toggle it twice.
                 boolean quoted = false;
-                int value;
-                while ((value = reader.read()) != -1) {
-                    char c = (char) value;
-                    if (c == '"') quoted = !quoted;
-                    if (!quoted && c == '\r') continue;
-                    if (!quoted && c == '\n') output.write(",,,\r\n");
-                    else output.write(c);
+                int length;
+                while ((length = reader.read(buffer)) != -1) {
+                    int start = 0;
+                    for (int i = 0; i < length; i++) {
+                        char c = buffer[i];
+                        if (c == '"') quoted = !quoted;
+                        if (quoted || (c != '\r' && c != '\n')) continue;
+                        // Copy each span unchanged. Outside quotes, discard CR and expand LF.
+                        if (i > start) output.write(buffer, start, i - start);
+                        if (c == '\n') output.write(suffix);
+                        start = i + 1;
+                    }
+                    if (start < length) output.write(buffer, start, length - start);
                 }
             }
             Path backup = path.resolveSibling(path.getFileName() + ".schema21-" + java.util.UUID.randomUUID() + ".bak");
@@ -146,8 +158,15 @@ public final class CsvFile implements Closeable {
         for (List<CsvCell> row : rows) {
             if (row.size() != COLUMN_COUNT) throw new IllegalArgumentException("Incorrect CSV column count");
         }
+        // Reuse the buffer within this action without retaining large item data across actions.
+        var line = new StringBuilder(384);
         for (List<CsvCell> row : rows) {
-            writer.write(row.stream().map(CsvCell::encoded).collect(Collectors.joining(",")));
+            line.setLength(0);
+            for (int i = 0; i < COLUMN_COUNT; i++) {
+                if (i > 0) line.append(',');
+                row.get(i).appendEncodedTo(line);
+            }
+            writer.write(line.toString());
             writer.write("\r\n");
         }
         writer.flush();

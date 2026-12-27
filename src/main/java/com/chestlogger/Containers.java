@@ -8,6 +8,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -16,11 +17,31 @@ public final class Containers {
     private Containers() { }
 
     public static List<Storage> inMenu(AbstractContainerMenu menu, ServerPlayer player) {
-        StorageAudit.track(Storage.ender(player));
-        Set<Storage> found = new LinkedHashSet<>();
-        Set<Container> visited = new LinkedHashSet<>();
-        for (var slot : menu.slots) collect(slot.container, found, visited);
-        return List.copyOf(found);
+        if (StorageAudit.find(player.getEnderChestInventory()) == null) StorageAudit.track(Storage.ender(player));
+        // Inspect every slot on every action. Mods can replace a slot without resizing the menu.
+        var found = new ArrayList<Storage>();
+        Container previous = null;
+        for (var slot : menu.slots) {
+            if (slot.container == previous) continue;
+            previous = slot.container;
+            collectMenu(previous, found);
+        }
+        return found.isEmpty() ? List.of() : List.copyOf(found);
+    }
+
+    private static void collectMenu(Container container, List<Storage> found) {
+        if (container instanceof CompoundContainer combined) {
+            var accessor = (CompoundContainerAccessor) combined;
+            collectMenu(accessor.chestlogger$getFirst(), found);
+            collectMenu(accessor.chestlogger$getSecond(), found);
+            return;
+        }
+        var storage = StorageAudit.find(container);
+        if (storage == null && (container instanceof BlockEntity || container instanceof Entity)) {
+            storage = resolve(container);
+        }
+        // Usually zero, one or two owners. Keep physical order even for interleaved slots.
+        if (storage != null && !found.contains(storage)) found.add(storage);
     }
 
     public static List<Storage> inContainer(Container container) {

@@ -33,10 +33,11 @@ public final class CsvTests {
             // A flush makes the action readable while the server still has the writer open.
             check(parse(path).size() == 2, "Written action is immediately readable");
             try {
-                file.append(List.of(List.of(CsvCell.text("invalid"))));
+                file.append(List.of(row("must not be written"), List.of(CsvCell.text("invalid"))));
                 throw new AssertionError("Invalid column count must fail");
             } catch (IllegalArgumentException expected) { }
         }
+        check(parse(path).size() == 2, "A malformed second row rejects the whole action");
         try (CsvFile file = new CsvFile(path)) { file.append(List.of(row("second event"))); }
         var parsed = parse(path);
         check(parsed.size() == 3, "Restart appends without repeating the header");
@@ -44,6 +45,20 @@ public final class CsvTests {
         check(parsed.get(2).get(0).equals("second event"), "Existing rows preserved");
         check(Files.readString(path).startsWith("\uFEFF"), "Excel encoding marker");
         check(parsed.stream().allMatch(r -> r.size() == CsvFile.COLUMN_COUNT), "Every row matches schema");
+
+        Path paired = folder.resolve("paired.csv");
+        var formula = CsvCell.text("  =SUM(1,2)");
+        check(formula.encoded().equals("\"'  =SUM(1,2)\""), "Formula protection goes inside CSV quotes");
+        var second = row("");
+        second.set(1, formula);
+        second.set(2, CsvCell.number(-340));
+        try (CsvFile file = new CsvFile(paired)) {
+            file.append(List.of(row("first"), second));
+            String expected = "first" + ",".repeat(CsvFile.COLUMN_COUNT - 1) + "\r\n"
+                    + "," + formula.encoded() + ",-340" + ",".repeat(CsvFile.COLUMN_COUNT - 3) + "\r\n";
+            check(Files.readString(paired).equals("\uFEFF" + CsvFile.HEADER + "\r\n" + expected),
+                    "One append flushes both rows in order, preserving empty cells and CRLF");
+        }
 
         Path invalid = folder.resolve("wrong.csv");
         Files.writeString(invalid, "old,schema\nkeep,this\n");

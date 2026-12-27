@@ -6,6 +6,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -70,6 +71,20 @@ public final class StorageAudit {
         var contents = storage.contents();
         if (contents != null) last.put(storage, contents);
     }
+    static Map<InventorySnapshot.ItemKey, Integer> beforeMenu(Storage storage) {
+        // Settling pending automation already reads the full inventory. A nested action
+        // under suspension still needs its own snapshot without observing the outer one.
+        var observed = suspended == 0 ? observeNow(storage) : null;
+        return observed != null ? observed : storage.contents();
+    }
+
+    static void acknowledgeMenu(Storage storage, Map<InventorySnapshot.ItemKey, Integer> after) {
+        if (!ChestLoggerCsv.isLogging() || !stores.containsKey(storage.owner)) return;
+        // Entity snapshots follow the current inventory, even if a horse resized mid-click.
+        if (storage.owner instanceof Entity entity) storage = track(Storage.entity(entity));
+        if (storage != null) last.put(storage, after);
+    }
+
     public static void observe(Storage storage) {
         if (suspended > 0) return;
         observeNow(storage);
@@ -77,7 +92,22 @@ public final class StorageAudit {
     /** Explicit baselines precede native extraction, even when its notifications are silenced. */
     public static void beforeTransfer(Container... containers) {
         if (!ChestLoggerCsv.isLogging()) return;
-        for (var container : containers) Containers.inContainer(container).forEach(StorageAudit::observeNow);
+        for (var container : containers) {
+            if (container instanceof CompoundContainer) {
+                Containers.inContainer(container).forEach(StorageAudit::observeNow);
+            } else {
+                observeNow(transferStorage(container));
+            }
+        }
+    }
+    // Reuse the tracked block adapter, never the observation. Each retry can see new changes.
+    static Storage transferStorage(Container container) {
+        if (container instanceof BlockEntity block) {
+            var storage = stores.get(block);
+            if (storage != null && storage.inventory == container
+                    && block.getLevel() != null && !block.getLevel().isClientSide()) return storage;
+        }
+        return Containers.resolve(container);
     }
     private static Map<InventorySnapshot.ItemKey, Integer> observeNow(Storage storage) {
         if (storage == null || !ChestLoggerCsv.isLogging()) return null;
@@ -96,6 +126,13 @@ public final class StorageAudit {
         return contents;
     }
     public static void observe(Object owner) {
+        // setChanged needs only the first baseline. Scope.prepare still reads fresh totals
+        // for nested scopes, and a separate owner may have replaced its inventory.
+        if (active != null && owner instanceof Container container) {
+            if (owner instanceof BlockEntity block && (block.getLevel() == null || block.getLevel().isClientSide())) return;
+            var tracked = find(container);
+            if (tracked != null && tracked.owner == owner && active.before.containsKey(tracked)) return;
+        }
         if (owner instanceof BlockEntity entity) observe(Storage.block(entity));
         else if (owner instanceof Container container) observe(find(container));
     }

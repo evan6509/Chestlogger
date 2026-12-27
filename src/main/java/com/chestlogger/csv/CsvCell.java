@@ -11,18 +11,32 @@ public record CsvCell(String value, boolean numeric) {
     }
 
     public String encoded() {
-        String safe = value;
-        if (!numeric && !safe.isEmpty()) {
+        var result = new StringBuilder(value.length() + 2);
+        appendEncodedTo(result);
+        return result.toString();
+    }
+
+    void appendEncodedTo(StringBuilder out) {
+        if (value.isEmpty()) return;
+        int quote = value.indexOf('"');
+        boolean quoted = quote >= 0 || value.indexOf(',') >= 0
+                || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0;
+        if (quoted) out.append('"');
+        if (!numeric) {
             // Spaces can hide a formula prefix in spreadsheet importers.
-            String trimmed = safe.stripLeading();
+            String trimmed = value.stripLeading();
             if ((!trimmed.isEmpty() && "=+-@".indexOf(trimmed.charAt(0)) >= 0)
-                    || "\t\r\n".indexOf(safe.charAt(0)) >= 0) {
-                safe = "'" + safe;
+                    || "\t\r\n".indexOf(value.charAt(0)) >= 0) {
+                out.append('\'');
             }
         }
-        if (safe.contains(",") || safe.contains("\"") || safe.contains("\r") || safe.contains("\n")) {
-            return "\"" + safe.replace("\"", "\"\"") + "\"";
+        int start = 0;
+        while (quote >= 0) {
+            out.append(value, start, quote).append("\"\"");
+            start = quote + 1;
+            quote = value.indexOf('"', start);
         }
-        return safe;
+        out.append(value, start, value.length());
+        if (quoted) out.append('"');
     }
 }
