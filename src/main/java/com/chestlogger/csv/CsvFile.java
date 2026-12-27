@@ -9,7 +9,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
-import java.util.stream.Collectors;
 
 /** One append-only UTF-8 file, flushed after every player action or hopper transfer. */
 public final class CsvFile implements Closeable {
@@ -146,8 +145,15 @@ public final class CsvFile implements Closeable {
         for (List<CsvCell> row : rows) {
             if (row.size() != COLUMN_COUNT) throw new IllegalArgumentException("Incorrect CSV column count");
         }
+        // Reuse the buffer within this action without retaining large item data across actions.
+        var line = new StringBuilder(384);
         for (List<CsvCell> row : rows) {
-            writer.write(row.stream().map(CsvCell::encoded).collect(Collectors.joining(",")));
+            line.setLength(0);
+            for (int i = 0; i < COLUMN_COUNT; i++) {
+                if (i > 0) line.append(',');
+                row.get(i).appendEncodedTo(line);
+            }
+            writer.write(line.toString());
             writer.write("\r\n");
         }
         writer.flush();
