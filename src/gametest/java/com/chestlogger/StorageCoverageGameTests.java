@@ -1,10 +1,12 @@
 package com.chestlogger;
 
+import com.mojang.serialization.JsonOps;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
@@ -249,6 +251,35 @@ public final class StorageCoverageGameTests {
         var context = new net.minecraft.world.item.context.BlockPlaceContext(player, InteractionHand.MAIN_HAND, box, hit);
         helper.assertTrue(((net.minecraft.world.item.BlockItem) Items.SHULKER_BOX).place(context).consumesAction(), "Filled box placed");
         helper.assertTrue(count(records(helper, player), "PLACE_CONTENTS", "minecraft:diamond") == 9, "Initial contents identify placer");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void hopperItemDataIsScopedToOneTransfer(GameTestHelper helper) throws IOException {
+        var pos = new BlockPos(2, 2, 2);
+        helper.setBlock(pos, Blocks.CHEST);
+        helper.setBlock(pos.below(), Blocks.HOPPER);
+        var source = Storage.block(helper.getBlockEntity(pos, BlockEntity.class));
+        var hopper = Storage.block(helper.getBlockEntity(pos.below(), BlockEntity.class));
+        var box = new ItemStack(Items.SHULKER_BOX);
+        var name = Component.literal("Supplies");
+        box.set(DataComponents.CUSTOM_NAME, name);
+        box.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(new ItemStack(Items.DIAMOND, 9))));
+        var ops = helper.getLevel().registryAccess().createSerializationContext(JsonOps.INSTANCE);
+        int start = allRecords(helper).size();
+        for (int i = 0; i < 2; i++) {
+            if (i == 1) name.append(" updated"); // Same stack and component patch, different JSON.
+            String expected = ItemStack.CODEC.encodeStart(ops, box).getOrThrow().toString();
+            ChestLoggerCsv.hopperTransferred(source, Map.of(hopper, 1), box);
+            var records = allRecords(helper);
+            var pair = records.subList(start, records.size());
+            helper.assertTrue(pair.size() == 2 && pair.stream().allMatch(row ->
+                            row.get("item_id").equals("minecraft:shulker_box")
+                                    && row.get("item_name").equals(name.getString())
+                                    && row.get("item_data").equals(expected)),
+                    "Both flushed endpoints describe the current filled box");
+            start = records.size();
+        }
         helper.succeed();
     }
 
