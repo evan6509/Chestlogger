@@ -1,5 +1,6 @@
 package com.chestlogger;
 
+import com.mojang.serialization.JsonOps;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -333,6 +334,78 @@ public final class StorageCoverageGameTests {
         item.playerTouch(player);
         helper.assertTrue(item.isRemoved(), "Dropped item actually picked up");
         helper.assertTrue(count(records(helper, player), "PICKUP_REMOVE", "minecraft:gold_ingot") == 3, "Collector and pickup quantity recorded");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void playerPickupIgnoresBlockedTouches(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.SURVIVAL);
+        var pos = Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2)));
+        var stack = new ItemStack(Items.DIAMOND, 7);
+        var item = new ItemEntity(helper.getLevel(), pos.x, pos.y, pos.z, stack.copy());
+        helper.getLevel().addFreshEntity(item);
+        int start = allRecords(helper).size();
+        item.setDefaultPickUpDelay();
+        item.playerTouch(player);
+        item.setNoPickUpDelay();
+        item.setTarget(java.util.UUID.randomUUID());
+        item.playerTouch(player);
+        helper.assertTrue(!item.isRemoved() && ItemStack.matches(stack, item.getItem()) && player.getInventory().isEmpty(),
+                "Pickup delay and a different target both prevent collection");
+        helper.assertTrue(allRecords(helper).size() == start, "Blocked touches produce no rows");
+        item.discard();
+        helper.succeed();
+    }
+
+    @GameTest
+    public void playerPickupLogsPartialAndFinalQuantities(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.SURVIVAL);
+        var inventory = player.getInventory();
+        for (int i = 0; i < inventory.getNonEquipmentItems().size(); i++) {
+            inventory.setItem(i, new ItemStack(Items.STONE, 64));
+        }
+        var stack = new ItemStack(Items.DIAMOND, 7);
+        stack.set(DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("Pickup diamond"));
+        var pos = Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2)));
+        var item = new ItemEntity(helper.getLevel(), pos.x, pos.y, pos.z, stack.copy());
+        helper.getLevel().addFreshEntity(item);
+        item.setNoPickUpDelay();
+        int start = allRecords(helper).size();
+        item.playerTouch(player);
+        helper.assertTrue(!item.isRemoved() && ItemStack.matches(stack, item.getItem()) && allRecords(helper).size() == start,
+                "A full inventory leaves the item and log unchanged");
+
+        inventory.setItem(0, stack.copyWithCount(62));
+        item.playerTouch(player);
+        helper.assertTrue(!item.isRemoved() && ItemStack.matches(stack.copyWithCount(5), item.getItem())
+                        && ItemStack.matches(stack.copyWithCount(64), inventory.getItem(0)), "Only two diamonds fit");
+        helper.assertTrue(allRecords(helper).size() == start + 1, "Partial pickup logged once");
+        inventory.setItem(1, ItemStack.EMPTY);
+        item.playerTouch(player);
+        helper.assertTrue(item.isRemoved() && ItemStack.matches(stack.copyWithCount(5), inventory.getItem(1)),
+                "Final pickup removes the entity and transfers the remainder");
+
+        var rows = allRecords(helper);
+        helper.assertTrue(rows.size() == start + 2, "Final pickup logged once");
+        var ops = helper.getLevel().registryAccess().createSerializationContext(JsonOps.INSTANCE);
+        var expected = ItemStack.CODEC.encodeStart(ops, stack.copyWithCount(1)).getOrThrow();
+        for (int i = 0; i < 2; i++) {
+            var row = rows.get(start + i);
+            int quantity = i == 0 ? 2 : 5;
+            helper.assertTrue(row.get("action").equals("PICKUP_REMOVE")
+                            && row.get("quantity").equals(Integer.toString(quantity))
+                            && row.get("quantity_delta").equals(Integer.toString(-quantity)),
+                    "Actual pickup quantity and delta");
+            helper.assertTrue(row.get("player_uuid").equals(player.getStringUUID())
+                            && row.get("player").equals(player.getGameProfile().name())
+                            && row.get("entity_uuid").equals(item.getStringUUID()),
+                    "Collector and ground item identified");
+            helper.assertTrue(row.get("item_id").equals("minecraft:diamond")
+                            && expected.equals(com.google.gson.JsonParser.parseString(row.get("item_data"))),
+                    "Pickup preserves the normalized item JSON including custom components");
+        }
         helper.succeed();
     }
 
