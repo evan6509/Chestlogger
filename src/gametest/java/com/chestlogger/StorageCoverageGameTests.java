@@ -1,6 +1,5 @@
 package com.chestlogger;
 
-import com.google.gson.JsonParser;
 import com.mojang.serialization.JsonOps;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
@@ -404,7 +403,7 @@ public final class StorageCoverageGameTests {
                             && row.get("entity_uuid").equals(item.getStringUUID()),
                     "Collector and ground item identified");
             helper.assertTrue(row.get("item_id").equals("minecraft:diamond")
-                            && expected.equals(JsonParser.parseString(row.get("item_data"))),
+                            && expected.equals(com.google.gson.JsonParser.parseString(row.get("item_data"))),
                     "Pickup preserves the normalized item JSON including custom components");
         }
         helper.succeed();
