@@ -13,6 +13,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -62,6 +63,90 @@ public final class ContainerGameTests {
         var named = records.stream().filter(r -> r.get("quantity").equals("3")).findFirst().orElseThrow();
         helper.assertTrue(named.get("item_name").equals("'=Rare, \"diamond\" 日本語"), "Spreadsheet formula protected");
         helper.assertTrue(named.get("item_data").contains("minecraft:custom_name"), "Custom item data preserved");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void menuTracksReplacedSlotsAndPendingChanges(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        var menu = player.inventoryMenu;
+        var pos = new BlockPos(1, 1, 1);
+        helper.setBlock(pos, Blocks.BARREL);
+        helper.setBlock(pos.east(), Blocks.BARREL);
+        var first = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        var second = helper.getBlockEntity(pos.east(), RandomizableContainerBlockEntity.class);
+        first.setItem(0, new ItemStack(Items.DIAMOND, 8));
+        StorageAudit.acknowledge(Storage.block(first));
+        int slot = menu.findSlot(player.getInventory(), 9).orElseThrow();
+        helper.assertTrue(Containers.inMenu(menu, player).isEmpty(), "Player inventory has no storage");
+        // Simulate a mod replacing slots in place with interleaved physical inventories.
+        var original = List.copyOf(menu.slots);
+        try {
+            menu.slots.set(slot, new Slot(first, 0, 0, 0));
+            menu.slots.set(slot + 1, new Slot(second, 0, 0, 0));
+            menu.slots.set(slot + 2, new Slot(first, 1, 0, 0));
+            helper.assertTrue(Containers.inMenu(menu, player).equals(List.of(Storage.block(first), Storage.block(second))),
+                    "Each physical inventory appears once in first-slot order");
+            int start = allRecords(helper).size();
+            first.getItem(0).shrink(2);
+            menu.clicked(slot + 3, 0, ContainerInput.PICKUP, player);
+            var pending = allRecords(helper);
+            helper.assertTrue(pending.size() == start + 1 && pending.getLast().get("action").equals("STORAGE_REMOVE")
+                    && pending.getLast().get("quantity").equals("2") && pending.getLast().get("player_uuid").isEmpty(),
+                    "A no-op settles pending automation without a player row");
+            first.getItem(0).grow(3);
+            menu.clicked(slot, 0, ContainerInput.PICKUP, player);
+            menu.clicked(slot + 1, 0, ContainerInput.PICKUP, player);
+            StorageAudit.observe(Storage.block(first));
+            StorageAudit.observe(Storage.block(second));
+            var records = allRecords(helper);
+            var rows = records.subList(start + 1, records.size());
+            helper.assertTrue(rows.size() == 3 && rows.getFirst().get("action").equals("STORAGE_ADD")
+                    && rows.getFirst().get("quantity").equals("3") && rows.getFirst().get("player_uuid").isEmpty(),
+                    "Silent growth precedes the pickup and re-observation adds no rows");
+            var moves = rows.stream().filter(r -> r.get("player_uuid").equals(player.getStringUUID())).toList();
+            helper.assertTrue(count(at(moves, first.getBlockPos()), "REMOVE", "minecraft:diamond") == 9
+                    && count(at(moves, second.getBlockPos()), "ADD", "minecraft:diamond") == 9,
+                    "The replacement slots identify the correct source and destination");
+        } finally {
+            for (int i = slot; i < slot + 3; i++) menu.slots.set(i, original.get(i));
+        }
+        helper.assertTrue(Containers.inMenu(menu, player).isEmpty(), "Restored menu drops the storage aliases");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void nestedMenuClickKeepsSeparateSnapshots(GameTestHelper helper) throws IOException {
+        var outer = helper.makeMockServerPlayerInLevel();
+        var inner = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(1, 1, 1);
+        helper.setBlock(pos, Blocks.BARREL);
+        helper.setBlock(pos.east(), Blocks.BARREL);
+        var first = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        var second = helper.getBlockEntity(pos.east(), RandomizableContainerBlockEntity.class);
+        first.setItem(0, new ItemStack(Items.DIAMOND, 8));
+        second.setItem(0, new ItemStack(Items.EMERALD, 4));
+        helper.useBlock(pos, outer);
+        helper.useBlock(pos.east(), inner);
+        int start = allRecords(helper).size();
+        var before = InventorySnapshot.capture(outer.containerMenu, outer);
+        try (var ignored = StorageAudit.suspend()) {
+            try {
+                first.getItem(0).shrink(2);
+                inner.containerMenu.clicked(0, 0, ContainerInput.QUICK_MOVE, inner);
+                first.getItem(0).shrink(1);
+            } finally {
+                ChestLoggerCsv.changed(outer, before);
+            }
+        }
+        StorageAudit.observe(Storage.block(first));
+        StorageAudit.observe(Storage.block(second));
+        helper.assertTrue(allRecords(helper).size() == start + 2
+                && count(records(helper, outer), "REMOVE", "minecraft:diamond") == 3
+                && count(records(helper, inner), "REMOVE", "minecraft:emerald") == 4,
+                "Each menu action has its own actor and is acknowledged exactly once");
+        outer.doCloseContainer();
+        inner.doCloseContainer();
         helper.succeed();
     }
 
