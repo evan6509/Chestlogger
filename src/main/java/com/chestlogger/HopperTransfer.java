@@ -1,5 +1,6 @@
 package com.chestlogger;
 
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 
@@ -17,13 +18,21 @@ public final class HopperTransfer {
         this.source = source;
         this.item = offered.copyWithCount(1);
         this.offeredCount = offered.getCount();
-        this.before = new LinkedHashMap<>();
-        for (var physical : Containers.inContainer(destination)) before.put(physical, count(physical.inventory, item));
+        if (destination instanceof CompoundContainer) {
+            this.before = new LinkedHashMap<>();
+            for (var physical : Containers.inContainer(destination)) {
+                before.put(physical, count(physical.inventory, item));
+            }
+        } else {
+            var physical = StorageAudit.transferStorage(destination);
+            this.before = physical == null ? Map.of() : Map.of(physical, count(physical.inventory, item));
+        }
     }
 
     public static HopperTransfer capture(Container source, int sourceSlot, Container destination, ItemStack offered) {
         if (!ChestLoggerCsv.isLogging() || offered.isEmpty()) return null;
-        var physicalSource = Containers.atSlot(source, sourceSlot);
+        var physicalSource = source instanceof CompoundContainer
+                ? Containers.atSlot(source, sourceSlot) : StorageAudit.transferStorage(source);
         if (physicalSource == null) return null;
         var transfer = new HopperTransfer(physicalSource, destination, offered);
         return transfer.before.isEmpty() ? null : transfer;
@@ -34,12 +43,16 @@ public final class HopperTransfer {
         // A failed insertion is restored by vanilla and must not create a removal row.
         if (moved <= 0) return;
         Map<Storage, Integer> additions = new LinkedHashMap<>();
+        int added = 0;
         for (var entry : before.entrySet()) {
             int delta = count(entry.getKey().inventory, item) - entry.getValue();
-            if (delta > 0) additions.put(entry.getKey(), delta);
+            if (delta > 0) {
+                additions.put(entry.getKey(), delta);
+                added += delta;
+            }
         }
         // Only log a complete, balanced transfer between supported physical containers.
-        if (additions.values().stream().mapToInt(Integer::intValue).sum() == moved) {
+        if (added == moved) {
             ChestLoggerCsv.hopperTransferred(source, additions, item);
             StorageAudit.acknowledge(source);
             additions.keySet().forEach(StorageAudit::acknowledge);

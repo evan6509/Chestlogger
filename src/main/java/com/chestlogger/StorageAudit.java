@@ -6,6 +6,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -91,7 +92,22 @@ public final class StorageAudit {
     /** Explicit baselines precede native extraction, even when its notifications are silenced. */
     public static void beforeTransfer(Container... containers) {
         if (!ChestLoggerCsv.isLogging()) return;
-        for (var container : containers) Containers.inContainer(container).forEach(StorageAudit::observeNow);
+        for (var container : containers) {
+            if (container instanceof CompoundContainer) {
+                Containers.inContainer(container).forEach(StorageAudit::observeNow);
+            } else {
+                observeNow(transferStorage(container));
+            }
+        }
+    }
+    // Reuse the tracked block adapter, never the observation. Each retry can see new changes.
+    static Storage transferStorage(Container container) {
+        if (container instanceof BlockEntity block) {
+            var storage = stores.get(block);
+            if (storage != null && storage.inventory == container
+                    && block.getLevel() != null && !block.getLevel().isClientSide()) return storage;
+        }
+        return Containers.resolve(container);
     }
     private static Map<InventorySnapshot.ItemKey, Integer> observeNow(Storage storage) {
         if (storage == null || !ChestLoggerCsv.isLogging()) return null;
