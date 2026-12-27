@@ -7,6 +7,7 @@ import com.mojang.serialization.JsonOps;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -67,11 +68,13 @@ public final class ChestLoggerCsv implements ModInitializer {
         ZonedDateTime time = ZonedDateTime.now();
         String eventId = UUID.randomUUID().toString();
         List<List<CsvCell>> rows = new ArrayList<>();
+        // All rows describe the same stack. Its components may change between transfers.
+        var transfer = new HopperItemData();
         for (var entry : additions.entrySet()) {
             var destination = entry.getKey();
             int quantity = entry.getValue();
-            rows.add(row(null, source, eventId, time, "HOPPER_REMOVE", item, -quantity, destination));
-            rows.add(row(null, destination, eventId, time, "HOPPER_ADD", item, quantity, source));
+            rows.add(row(null, source, eventId, time, "HOPPER_REMOVE", item, -quantity, destination, transfer));
+            rows.add(row(null, destination, eventId, time, "HOPPER_ADD", item, quantity, source, transfer));
         }
         write(rows);
     }
@@ -179,18 +182,37 @@ public final class ChestLoggerCsv implements ModInitializer {
         write(rows);
     }
 
+    private static final class HopperItemData {
+        private RegistryAccess registries;
+        private String json;
+    }
+
+    private static String encodeItem(ItemStack item, RegistryAccess registries, HopperItemData transfer) {
+        if (transfer != null && transfer.registries == registries) return transfer.json;
+        var ops = registries.createSerializationContext(JsonOps.INSTANCE);
+        var encoded = ItemStack.CODEC.encodeStart(ops, item);
+        String json = encoded.resultOrPartial(error -> LOGGER.warn("Unable to encode logged item data: {}", error))
+                .map(Object::toString).orElse("");
+        // Partial results still belong in the row, but each failed encode must report its own warning.
+        if (transfer != null && encoded.isSuccess()) {
+            transfer.registries = registries;
+            transfer.json = json;
+        }
+        return json;
+    }
+
     private static List<CsvCell> row(ServerPlayer player, Storage container,
                                     String eventId, ZonedDateTime time, String action,
                                     ItemStack item, int delta, Storage related) {
+        return row(player, container, eventId, time, action, item, delta, related, null);
+    }
+
+    private static List<CsvCell> row(ServerPlayer player, Storage container,
+                                    String eventId, ZonedDateTime time, String action,
+                                    ItemStack item, int delta, Storage related, HopperItemData transfer) {
         var level = container.level();
         BlockPos pos = container.pos();
-        String itemData = "";
-        if (item != null) {
-            var ops = level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
-            itemData = ItemStack.CODEC.encodeStart(ops, item).resultOrPartial(
-                    error -> LOGGER.warn("Unable to encode logged item data: {}", error))
-                    .map(Object::toString).orElse("");
-        }
+        String itemData = item == null ? "" : encodeItem(item, level.registryAccess(), transfer);
         return List.of(
                 CsvCell.text(eventId),
                 CsvCell.text(time.withNano(0).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)),
