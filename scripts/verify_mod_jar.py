@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+from server_asset import server_assets
 import sys
 from zipfile import ZipFile
 
@@ -57,6 +58,7 @@ def verify(directory, version=None, target=None, *, paired=False):
 def verify_pair(directory, version=None):
     version = version or os.environ.get("CHESTLOGGER_VERSION", properties()["mod_version"])
     expected = {f"chestlogger-csv-{version}+mc{target}.jar" for target in TARGETS}
+    expected.update(jar.name for jar in server_assets(directory))
     actual = {p.name for p in Path(directory).glob("*.jar") if not p.name.endswith("-sources.jar")}
     if actual != expected:
         raise ValueError(f"Expected exact target pair {sorted(expected)}; found {sorted(actual)}")

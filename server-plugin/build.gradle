@@ -1,0 +1,125 @@
+plugins {
+    id 'java'
+}
+
+group = 'com.chestlogger'
+version = '1.0.0'
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        url = 'https://hub.spigotmc.org/nexus/content/repositories/snapshots/'
+        content { includeGroup 'org.spigotmc' }
+    }
+    maven {
+        url = 'https://repo.purpurmc.org/snapshots/'
+        content { includeGroup 'org.purpurmc.purpur' }
+    }
+    maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+}
+
+// Keep the ordinary plugin and its tests on the Spigot API. Only the optional
+// adapter and its tests can link to Paper's region schedulers and events.
+sourceSets {
+    main.java {
+        srcDir '../src/main/java'
+        include 'com/chestlogger/csv/*.java', 'com/chestlogger/plugin/*.java'
+    }
+    paper { compileClasspath += main.output }
+    paperTest { compileClasspath += main.output + paper.output + test.output }
+}
+
+def platforms = [
+    Spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-SNAPSHOT',
+    Spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT',
+    Paper262: 'io.papermc.paper:paper-api:26.2.build.135-stable',
+    Paper263: 'io.papermc.paper:paper-api:26.3.build.278-stable',
+    Purpur262: 'org.purpurmc.purpur:purpur-api:26.2.build.2633-stable',
+    Purpur263: 'org.purpurmc.purpur:purpur-api:26.3.build.2662-stable',
+    Folia262: 'dev.folia:folia-api:26.2.build.7-beta',
+    Folia263: 'dev.folia:folia-api:26.3.build.31-stable'
+]
+
+configurations {
+    paperTestImplementation.extendsFrom testImplementation
+    mockitoAgent { transitive = false }
+}
+
+dependencies {
+    compileOnly platforms.Spigot262
+    testCompileOnly platforms.Spigot262
+    paperCompileOnly platforms.Paper262
+    paperTestCompileOnly platforms.Paper262
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+    testImplementation 'org.mockito:mockito-core:5.20.0'
+    mockitoAgent 'org.mockito:mockito-core:5.20.0'
+}
+
+processResources {
+    def pluginVersion = project.version
+    inputs.property 'version', pluginVersion
+    filesMatching('plugin.yml') { expand version: pluginVersion }
+}
+
+jar {
+    from sourceSets.paper.output
+    from '../LICENSE'
+    from '../NOTICE'
+}
+
+// Exercise the packaged JAR in a fresh test process with just one server API.
+platforms.each { name, coordinate ->
+    def api = configurations.create("api${name}")
+    dependencies.add(api.name, coordinate)
+    def spigot = name.startsWith('Spigot')
+    def suite = name == 'Spigot262' ? tasks.named('test') : tasks.register("test${name}", Test)
+    suite.configure {
+        useJUnitPlatform()
+        maxHeapSize = '256m'
+        jvmArgumentProviders.add({ ["-javaagent:${configurations.mockitoAgent.singleFile}"] } as CommandLineArgumentProvider)
+        def outputsToTest = files(sourceSets.test.output.classesDirs)
+        if (!spigot) outputsToTest.from(sourceSets.paperTest.output.classesDirs)
+        testClassesDirs = outputsToTest
+        classpath = files(outputsToTest, tasks.jar, configurations.testRuntimeClasspath, api)
+        systemProperty 'platform', name
+    }
+    if (name == 'Paper262') tasks.check { dependsOn suite }
+}
+tasks.register('testPlatforms') {
+    group = 'verification'
+    description = 'Run the plugin tests on every target API in isolation.'
+    dependsOn tasks.withType(Test)
+}
+
+// Optional integration tests compile the original Folia scheduler sources
+// against small world/entity fixtures. None of this goes into the plugin JAR.
+['Folia262', 'Folia263'].each { name ->
+    def bundle = configurations.create("bundle${name}")
+    dependencies.add(bundle.name, platforms[name].replace('folia-api', 'dev-bundle') + '@zip')
+    def sources = tasks.register("extract${name}Schedulers", Sync) {
+        from({ zipTree(bundle.singleFile) }) {
+            include 'patches/**/FoliaEntityScheduler.java',
+                'patches/**/EntityScheduler.java', 'patches/**/ReferenceList.java'
+            includeEmptyDirs = false
+        }
+        into layout.buildDirectory.dir("generated/${name}")
+    }
+    def integration = sourceSets.create("scheduler${name}") {
+        java.srcDirs('src/schedulerTest/java', sources)
+        compileClasspath += sourceSets.main.output + sourceSets.paper.output
+    }
+    def libraries = configurations[integration.implementationConfigurationName]
+    libraries.extendsFrom(configurations.testImplementation, configurations["api${name}"])
+    dependencies.add(libraries.name, 'ca.spottedleaf:concurrentutil:0.0.10')
+    dependencies.add(libraries.name, 'org.jetbrains:annotations:26.0.2')
+    tasks.named("test${name}") {
+        testClassesDirs = testClassesDirs + integration.output.classesDirs
+        classpath += integration.runtimeClasspath
+    }
+}

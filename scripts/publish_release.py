@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from server_asset import server_assets
 import re
 import subprocess
 import sys
@@ -67,6 +68,7 @@ def write_changelog(path, version, builds, notes, repository, commit, commits):
         f"## Commits\n\n{commits}\n\n"
         "## Install\n\nChoose the JAR matching your Minecraft version and put it in the server's `mods` folder.\n\n"
         + "\n".join(installs) + "\n\n"
+        + "The standalone `chestlogger-csv-server.jar` goes in `plugins/`.\n\n"
         + f"Source: [{commit[:7]}](https://github.com/{repository}/commit/{commit}).\n",
         encoding="utf-8")
 
@@ -86,7 +88,7 @@ def main():
     repository = os.environ["GITHUB_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
     builds = verify_pair(directory, version)
-    jars = [jar for jar, _ in builds]
+    jars = [jar for jar, _ in builds] + server_assets(directory)
     pages = json.loads(gh("api", f"repos/{repository}/releases?per_page=100", "--paginate", "--slurp"))
     releases = [release for page in pages for release in page]
     matches = [release for release in releases if release["tag_name"] == tag]
@@ -138,7 +140,7 @@ def main():
     print(f"Published: {url}")
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            summary.write(f"Published [{tag}]({url}) with both installable JARs, changelog, and checksums.\n")
+            summary.write(f"Published [{tag}]({url}) with Fabric and server JARs, changelog, and checksums.\n")
 
 
 if __name__ == "__main__":

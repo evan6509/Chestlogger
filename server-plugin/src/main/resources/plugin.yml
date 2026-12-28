@@ -1,0 +1,10 @@
+name: ChestLoggerCSV
+main: com.chestlogger.plugin.ChestLogger
+version: '${version}'
+api-version: '26.2'
+folia-supported: true
+description: Record container activity in an append-only CSV.
+commands:
+  chestlogger:
+    description: Show the Chest Logger CSV version
+    usage: /chestlogger info

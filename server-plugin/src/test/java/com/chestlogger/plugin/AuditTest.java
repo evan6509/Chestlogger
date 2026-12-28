@@ -1,0 +1,398 @@
+package com.chestlogger.plugin;
+
+import com.chestlogger.csv.CsvFile;
+import com.chestlogger.plugin.AuditLog.*;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Server;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.Chest;
+import org.bukkit.block.Container;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.block.*;
+import org.bukkit.event.inventory.*;
+import org.bukkit.inventory.DoubleChestInventory;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginDescriptionFile;
+import org.bukkit.scheduler.BukkitScheduler;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class AuditTest {
+    @TempDir Path dir;
+    Path file;
+    AuditLog log;
+    AuditListener listener;
+    final List<Runnable> tasks = new ArrayList<>();
+    final World world = mock(World.class);
+    final Player player = mock(Player.class);
+    final Plugin plugin = mock(Plugin.class);
+    final Server server = mock(Server.class);
+
+    @BeforeEach
+    void setup() throws IOException {
+        when(world.getKey()).thenReturn(NamespacedKey.minecraft("overworld"));
+        when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(true);
+        when(player.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(player.getName()).thenReturn("Alex");
+        when(plugin.getServer()).thenReturn(server);
+        var scheduler = mock(BukkitScheduler.class);
+        when(server.getScheduler()).thenReturn(scheduler);
+        when(scheduler.runTask(eq(plugin), any(Runnable.class))).thenAnswer(call -> {
+            tasks.add(call.getArgument(1));
+            return null;
+        });
+        file = dir.resolve("ChestLog/chestlog.csv");
+        log = new AuditLog(file, Logger.getAnonymousLogger());
+        listener = new AuditListener(new Platform(plugin), log);
+    }
+
+    @AfterEach void stop() { if (listener != null) listener.close(); }
+
+    void tick() {
+        List.copyOf(tasks).forEach(Runnable::run);
+        tasks.clear();
+    }
+
+    class Box {
+        final Block block = mock(Block.class);
+        final Inventory inventory = mock(Inventory.class);
+        final Container holder;
+
+        Box(int x, Material type, ItemStack... contents) {
+            var at = new Location(world, x, 60, -37);
+            when(world.getBlockAt(x, 60, -37)).thenReturn(block);
+            when(world.getBlockAt(at)).thenReturn(block);
+            when(block.getLocation()).thenReturn(at);
+            when(block.getType()).thenReturn(type);
+            if (type == Material.CHEST) {
+                var chest = mock(Chest.class);
+                when(chest.getBlockInventory()).thenReturn(inventory);
+                holder = chest;
+            } else {
+                holder = mock(Container.class);
+                when(holder.getInventory()).thenReturn(inventory);
+            }
+            when(holder.getType()).thenReturn(type);
+            when(block.getState()).thenReturn(holder);
+            when(inventory.getHolder()).thenReturn(holder);
+            when(inventory.getLocation()).thenReturn(at);
+            when(inventory.getSize()).thenReturn(27);
+            set(contents);
+        }
+
+        void set(ItemStack... items) { when(inventory.getContents()).thenReturn(items); }
+    }
+
+    static ItemStack diamonds(int count) {
+        var stack = mock(ItemStack.class);
+        when(stack.getType()).thenReturn(Material.DIAMOND);
+        when(stack.getAmount()).thenReturn(count);
+        return stack;
+    }
+
+    void open(Inventory inventory) {
+        var event = mock(InventoryOpenEvent.class);
+        when(event.getPlayer()).thenReturn(player);
+        when(event.getInventory()).thenReturn(inventory);
+        listener.open(event);
+    }
+
+    void click(Inventory inventory, ItemStack stack) {
+        var event = mock(InventoryClickEvent.class);
+        when(event.getWhoClicked()).thenReturn(player);
+        when(event.getInventory()).thenReturn(inventory);
+        when(event.getCurrentItem()).thenReturn(stack);
+        when(event.getAction()).thenReturn(InventoryAction.PICKUP_ALL);
+        listener.click(event);
+    }
+
+    @Test void packagedDescriptorAndIsolation() throws Exception {
+        var resource = ChestLogger.class.getResource("/plugin.yml");
+        assertEquals("jar", resource.getProtocol());
+        try (var in = resource.openStream()) {
+            var description = new PluginDescriptionFile(in);
+            assertEquals(ChestLogger.class, Class.forName(description.getMain()));
+            assertEquals("26.2", description.getAPIVersion());
+            assertTrue(description.getCommands().containsKey("chestlogger"));
+        }
+        assertTrue(Files.isRegularFile(Path.of(ChestLogger.class.getProtectionDomain().getCodeSource().getLocation().toURI())));
+        assertEquals(1, Collections.list(getClass().getClassLoader().getResources("org/bukkit/Server.class")).size());
+        boolean spigot = System.getProperty("platform").startsWith("Spigot");
+        assertEquals(spigot, Platform.detect(plugin).getClass() == Platform.class);
+        if (spigot) assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("io.papermc.paper.threadedregions.scheduler.EntityScheduler"));
+    }
+
+    @Test void cancelledEventsAreSkippedByBukkitAndBuildDenialIsHonoured() throws Exception {
+        for (var method : AuditListener.class.getDeclaredMethods()) {
+            var handler = method.getAnnotation(EventHandler.class);
+            if (handler == null) continue;
+            assertEquals(EventPriority.MONITOR, handler.priority());
+            if (Cancellable.class.isAssignableFrom(method.getParameterTypes()[0])) assertTrue(handler.ignoreCancelled());
+        }
+        var place = mock(BlockPlaceEvent.class);
+        listener.place(place);
+        verify(place, never()).getBlockPlaced();
+        assertTrue(rows().isEmpty());
+    }
+
+    @Test void accessClicksDragAndUnrelatedAutomaticChange() throws Exception {
+        var box = new Box(-8, Material.CHEST, diamonds(4), diamonds(7));
+        open(box.inventory);
+        click(box.inventory, diamonds(7));
+        box.set(diamonds(5), diamonds(6));
+        tick(); // rearrangement
+        click(box.inventory, diamonds(6));
+        box.set(diamonds(8));
+        var drag = mock(InventoryDragEvent.class);
+        when(drag.getWhoClicked()).thenReturn(player);
+        when(drag.getInventory()).thenReturn(box.inventory);
+        when(drag.getRawSlots()).thenReturn(Set.of(1, 2));
+        var cursor = diamonds(4);
+        when(drag.getOldCursor()).thenReturn(cursor);
+        listener.drag(drag); // delimit previous click before the scheduled tick
+        var named = diamonds(1);
+        var meta = mock(ItemMeta.class);
+        when(named.hasItemMeta()).thenReturn(true);
+        when(named.getItemMeta()).thenReturn(meta);
+        when(meta.hasDisplayName()).thenReturn(true);
+        when(meta.getDisplayName()).thenReturn(" =SUM(1,2)\"\r\n日本語");
+        when(meta.getAsComponentString()).thenReturn("[minecraft:custom_name=...]");
+        box.set(diamonds(12), named);
+        tick();
+        var close = mock(InventoryCloseEvent.class);
+        when(close.getPlayer()).thenReturn(player);
+        listener.closeMenu(close);
+        var rows = rows();
+        assertEquals(List.of("OPEN", "REMOVE", "ADD", "STORAGE_ADD", "CLOSE"), actions(rows));
+        assertEquals(List.of("3", "-3"), rows.get(1).subList(15, 17));
+        assertEquals("4", rows.get(2).get(16));
+        assertEquals("Alex", rows.get(2).get(10));
+        assertEquals("", rows.get(3).get(10));
+        assertEquals("' =SUM(1,2)\"\r\n日本語", rows.get(3).get(14));
+        assertEquals("-8", rows.getFirst().get(7));
+        assertTrue(rows.get(3).get(17).contains("\"count\":1"));
+        assertTrue(rows.get(3).get(17).contains("custom_name"));
+    }
+
+    @Test void hopperCountsOnlyConfirmedIncreasesAndLinksEndpoints() throws Exception {
+        var source = new Box(-1, Material.HOPPER, diamonds(1));
+        var target = new Box(0, Material.CHEST, diamonds(60));
+        var move = mock(InventoryMoveItemEvent.class);
+        when(move.getInitiator()).thenReturn(source.inventory);
+        when(move.getSource()).thenReturn(source.inventory);
+        when(move.getDestination()).thenReturn(target.inventory);
+        var offered = diamonds(4);
+        when(move.getItem()).thenReturn(offered);
+        listener.move(move);
+        tick();
+        assertTrue(rows().isEmpty());
+        listener.move(move);
+        target.set(diamonds(62));
+        listener.move(move);
+        target.set(diamonds(64));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("HOPPER_REMOVE", "HOPPER_ADD", "HOPPER_REMOVE", "HOPPER_ADD"), actions(rows));
+        for (int i : List.of(0, 2)) {
+            assertEquals(rows.get(i).get(0), rows.get(i + 1).get(0));
+            assertEquals("-2", rows.get(i).get(16));
+            assertEquals("2", rows.get(i + 1).get(16));
+            assertEquals("0", rows.get(i).get(18));
+            assertEquals("-1", rows.get(i + 1).get(18));
+            assertEquals("", rows.get(i).get(10));
+        }
+    }
+
+    @Test void placementMiningAndExplosionPreservePhysicalContents() throws Exception {
+        var box = new Box(10, Material.CHEST, diamonds(13), diamonds(2));
+        var place = mock(BlockPlaceEvent.class);
+        when(place.getPlayer()).thenReturn(player);
+        when(place.canBuild()).thenReturn(true);
+        when(place.getBlockPlaced()).thenReturn(box.block);
+        listener.place(place);
+        var mine = mock(BlockBreakEvent.class);
+        when(mine.getPlayer()).thenReturn(player);
+        when(mine.getBlock()).thenReturn(box.block);
+        listener.mine(mine);
+        var boom = mock(BlockExplodeEvent.class);
+        when(boom.blockList()).thenReturn(List.of(box.block));
+        when(boom.getExplosionResult()).thenReturn(org.bukkit.ExplosionResult.KEEP, org.bukkit.ExplosionResult.DESTROY);
+        listener.blockExplosion(boom);
+        listener.blockExplosion(boom);
+        var rows = rows();
+        assertEquals(List.of("PLACE", "PLACE_CONTENTS", "BREAK", "BREAK_CONTENTS", "EXPLOSION", "EXPLOSION_CONTENTS"), actions(rows));
+        assertEquals("15", rows.get(1).get(16));
+        assertEquals("-15", rows.get(3).get(16));
+        assertEquals(rows.get(2).get(0), rows.get(3).get(0));
+        assertEquals("", rows.get(5).get(10));
+        verify((Chest) box.holder, never()).getInventory();
+    }
+
+    @Test void cancelledBreakIsFilteredByRealRegisteredListener() throws Exception {
+        var metadata = AuditListener.class.getMethod("mine", BlockBreakEvent.class).getAnnotation(EventHandler.class);
+        var registered = new org.bukkit.plugin.RegisteredListener(listener,
+                (target, event) -> ((AuditListener) target).mine((BlockBreakEvent) event),
+                metadata.priority(), plugin, metadata.ignoreCancelled());
+        var box = new Box(34, Material.CHEST, diamonds(1));
+        var event = new BlockBreakEvent(box.block, player);
+        event.setCancelled(true);
+        registered.callEvent(event);
+        assertTrue(rows().isEmpty());
+        event.setCancelled(false);
+        registered.callEvent(event);
+        assertEquals(List.of("BREAK", "BREAK_CONTENTS"), actions(rows()));
+    }
+
+    @Test void splitChestUsesPhysicalHalvesAndOneTransferBudget() throws Exception {
+        var source = new Box(6, Material.HOPPER, diamonds(3));
+        var left = new Box(7, Material.CHEST, diamonds(63));
+        var right = new Box(8, Material.CHEST);
+        var pair = mock(DoubleChestInventory.class);
+        when(pair.getLeftSide()).thenReturn(left.inventory);
+        when(pair.getRightSide()).thenReturn(right.inventory);
+        open(pair);
+        var move = mock(InventoryMoveItemEvent.class);
+        when(move.getSource()).thenReturn(source.inventory);
+        when(move.getInitiator()).thenReturn(source.inventory);
+        when(move.getDestination()).thenReturn(pair);
+        var stack = diamonds(3);
+        when(move.getItem()).thenReturn(stack);
+        listener.move(move);
+        left.set(diamonds(64));
+        right.set(diamonds(4));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "OPEN", "HOPPER_REMOVE", "HOPPER_ADD", "HOPPER_REMOVE",
+                "HOPPER_ADD", "STORAGE_ADD"), actions(rows));
+        assertEquals(rows.get(0).get(0), rows.get(1).get(0));
+        assertEquals(rows.get(2).get(0), rows.get(5).get(0));
+        assertEquals("7", rows.get(3).get(7));
+        assertEquals("1", rows.get(3).get(16));
+        assertEquals("8", rows.get(5).get(7));
+        assertEquals("2", rows.get(5).get(16));
+        assertEquals("2", rows.get(6).get(16));
+        assertTrue(rows.subList(2, rows.size()).stream().allMatch(row -> row.get(10).isEmpty()));
+    }
+
+    @Test void burnWithViewerIsAutomaticAndUnloadedOrReplacedInventoriesAreSkipped() throws Exception {
+        var furnace = new Box(33, Material.FURNACE, diamonds(3));
+        open(furnace.inventory);
+        var event = mock(FurnaceBurnEvent.class);
+        when(event.getBlock()).thenReturn(furnace.block);
+        listener.fuel(event);
+        furnace.set(diamonds(2));
+        tick();
+        listener.fuel(event);
+        furnace.set();
+        when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(false);
+        tick();
+        when(world.isChunkLoaded(anyInt(), anyInt())).thenReturn(true);
+        listener.fuel(event);
+        when(furnace.holder.getType()).thenReturn(Material.BARREL);
+        furnace.set(diamonds(55));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "STORAGE_REMOVE"), actions(rows));
+        assertEquals("", rows.get(1).get(10));
+        assertEquals("-1", rows.get(1).get(16));
+    }
+
+    @Test void concurrentBatchesRemainTogetherAndRestartValidatesFile() throws Exception {
+        var item = new Item("minecraft:diamond", "💎", "[]");
+        try (var threads = Executors.newFixedThreadPool(6)) {
+            var writes = new ArrayList<java.util.concurrent.Future<?>>();
+            for (int index = 0; index < 6; ++index) {
+                var site = new Site("minecraft:overworld", "minecraft:barrel", index, 63, -2, null, null);
+                writes.add(threads.submit(() -> {
+                    for (int i = 1; i <= 80; ++i) {
+                        var batch = new Batch();
+                        batch.row(site, null, "BREAK", null, 0, null);
+                        batch.row(site, null, "BREAK_CONTENTS", item, -i, null);
+                        log.write(batch);
+                    }
+                }));
+            }
+            for (var future : writes) future.get();
+        }
+        listener.close();
+        var original = Files.readString(file);
+        assertTrue(original.startsWith("\uFEFF" + CsvFile.HEADER + "\r\n"));
+        var rows = rows();
+        assertEquals(960, rows.size());
+        var ids = new HashSet<String>();
+        for (int i = 0; i < rows.size(); i += 2) {
+            assertTrue(ids.add(rows.get(i).get(0)));
+            assertEquals(rows.get(i).get(0), rows.get(i + 1).get(0));
+            assertEquals(rows.get(i).get(7), rows.get(i + 1).get(7));
+        }
+        try (var reopened = new AuditLog(file, Logger.getAnonymousLogger())) {
+            var batch = new Batch();
+            batch.row(new Site("world", "minecraft:chest", 1, 2, 3, null, null), null, "DESTROY", null, 0, null);
+            reopened.write(batch);
+        }
+        assertEquals(961, rows().size());
+        Files.writeString(file, original + "partial");
+        assertThrows(IOException.class, () -> new AuditLog(file, Logger.getAnonymousLogger()));
+        assertEquals(original + "partial", Files.readString(file));
+    }
+
+    private static List<String> actions(List<List<String>> rows) {
+        return rows.stream().map(r -> r.get(12)).toList();
+    }
+
+    private List<List<String>> rows() throws IOException {
+        var rows = parse(file);
+        assertEquals(CsvFile.HEADER, String.join(",", rows.removeFirst()));
+        assertTrue(rows.stream().allMatch(row -> row.size() == 24));
+        return rows;
+    }
+
+    public static List<List<String>> parse(Path path) throws IOException {
+        String text = Files.readString(path, StandardCharsets.UTF_8);
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        List<List<String>> rows = new ArrayList<>();
+        List<String> row = new ArrayList<>();
+        StringBuilder cell = new StringBuilder();
+        boolean quoted = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '"') {
+                if (quoted && i + 1 < text.length() && text.charAt(i + 1) == '"') {
+                    cell.append('"');
+                    i++;
+                } else quoted = !quoted;
+            } else if (c == ',' && !quoted) {
+                row.add(cell.toString());
+                cell.setLength(0);
+            } else if (c == '\n' && !quoted) {
+                row.add(cell.toString());
+                rows.add(List.copyOf(row));
+                row.clear();
+                cell.setLength(0);
+            } else if (c != '\r' || quoted) cell.append(c);
+        }
+        if (quoted || !row.isEmpty() || !cell.isEmpty()) throw new IOException("Unfinished CSV record");
+        return rows;
+    }
+}
