@@ -13,7 +13,7 @@ from release_version import parse_version, properties
 TARGETS = json.loads((Path(__file__).resolve().parents[1] / "targets.json").read_text())
 
 
-def verify(directory, version=None, target=None, *, paired=False):
+def verify(directory, version=None, target=None, *, combined=False):
     target = target or os.environ.get("CHESTLOGGER_TARGET", "26.2")
     if target not in TARGETS:
         raise ValueError(f"Unsupported Minecraft target: {target}")
@@ -23,7 +23,7 @@ def verify(directory, version=None, target=None, *, paired=False):
     full_version = f"{version}+mc{target}"
     filename = f"chestlogger-csv-{full_version}.jar"
     jars = [path for path in Path(directory).glob("*.jar") if not path.name.endswith("-sources.jar")]
-    if paired:
+    if combined:
         jars = [path for path in jars if path.name == filename]
     if len(jars) != 1 or jars[0].name != filename:
         raise ValueError(f"Expected one installable JAR named {filename}; found {jars}")
@@ -54,18 +54,18 @@ def verify(directory, version=None, target=None, *, paired=False):
     return jars[0], metadata
 
 
-def verify_pair(directory, version=None):
+def verify_all(directory, version=None):
     version = version or os.environ.get("CHESTLOGGER_VERSION", properties()["mod_version"])
     expected = {f"chestlogger-csv-{version}+mc{target}.jar" for target in TARGETS}
     actual = {p.name for p in Path(directory).glob("*.jar") if not p.name.endswith("-sources.jar")}
     if actual != expected:
-        raise ValueError(f"Expected exact target pair {sorted(expected)}; found {sorted(actual)}")
-    return [verify(directory, version, target, paired=True) for target in TARGETS]
+        raise ValueError(f"Expected exact target set {sorted(expected)}; found {sorted(actual)}")
+    return [verify(directory, version, target, combined=True) for target in TARGETS]
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--pair":
-        for jar, metadata in verify_pair(sys.argv[2]):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--all", "--pair"):
+        for jar, metadata in verify_all(sys.argv[2]):
             print(f"Verified {jar} (mod version {metadata['version']})")
         return
     target = os.environ.get("CHESTLOGGER_TARGET", "26.2")
