@@ -47,8 +47,7 @@ public final class CommandAuditBenchmark {
         var server = helper.getLevel().getServer();
         var source = server.createCommandSourceStack().withSuppressedOutput();
         var commands = server.getCommands();
-        var parse = commands.getDispatcher().parse("chestlogger info", source);
-        Runnable command = () -> commands.performCommand(parse, "chestlogger info");
+        Runnable command = GameTestCompat.prepareInfo(commands, source);
         Runnable tick = () -> ServerTickEvents.END_SERVER_TICK.invoker().onEndTick(server);
         thread.setThreadAllocatedMemoryEnabled(true);
         try (var state = new StorageAuditRegressionGameTests.AuditState();

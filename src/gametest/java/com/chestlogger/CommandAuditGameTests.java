@@ -109,7 +109,7 @@ public final class CommandAuditGameTests {
         chest.setItem(0, new ItemStack(Items.DIAMOND, 5));
         StorageAudit.acknowledge(Storage.block(chest));
         var player = helper.makeMockServerPlayerInLevel();
-        var commands = helper.getLevel().getServer().getCommands();
+        var commands = GameTestCompat.testCommands(helper);
         commands.getDispatcher().register(Commands.literal("audit_test_name").executes(context -> {
             chest.getItem(0).set(DataComponents.CUSTOM_NAME, Component.literal("Same count variant"));
             return 1;
@@ -147,7 +147,7 @@ public final class CommandAuditGameTests {
         chest.setItem(0, new ItemStack(Items.DIAMOND, 5));
         StorageAudit.acknowledge(Storage.block(chest));
         var player = helper.makeMockServerPlayerInLevel();
-        var commands = helper.getLevel().getServer().getCommands();
+        var commands = GameTestCompat.testCommands(helper);
         List<Runnable> changes = List.of(
                 () -> chest.getItem(0).applyComponents(DataComponentPatch.builder()
                         .set(DataComponents.CUSTOM_NAME, Component.literal("Applied patch")).build()),
@@ -185,7 +185,7 @@ public final class CommandAuditGameTests {
         StorageAudit.acknowledge(Storage.block(chest));
         var outer = helper.makeMockServerPlayerInLevel();
         var inner = helper.makeMockServerPlayerInLevel();
-        var commands = helper.getLevel().getServer().getCommands();
+        var commands = GameTestCompat.testCommands(helper);
         commands.getDispatcher().register(Commands.literal("audit_test_inner_scoped").executes(context -> {
             chest.setItem(0, new ItemStack(Items.GOLD_INGOT, 2));
             return 1;
@@ -223,7 +223,7 @@ public final class CommandAuditGameTests {
         chest.setItem(0, new ItemStack(Items.DIAMOND, 8));
         StorageAudit.acknowledge(Storage.block(chest));
         var player = helper.makeMockServerPlayerInLevel();
-        var commands = helper.getLevel().getServer().getCommands();
+        var commands = GameTestCompat.testCommands(helper);
         commands.getDispatcher().register(Commands.literal("audit_test_queued_inner").executes(context -> {
             chest.setItem(0, new ItemStack(Items.GOLD_INGOT, 2));
             return 1;

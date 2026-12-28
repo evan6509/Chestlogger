@@ -13,7 +13,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.inventory.ContainerInput;
-import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -82,9 +81,9 @@ public final class ContainerGameTests {
         // Simulate a mod replacing slots in place with interleaved physical inventories.
         var original = List.copyOf(menu.slots);
         try {
-            menu.slots.set(slot, new Slot(first, 0, 0, 0));
-            menu.slots.set(slot + 1, new Slot(second, 0, 0, 0));
-            menu.slots.set(slot + 2, new Slot(first, 1, 0, 0));
+            menu.slots.set(slot, GameTestCompat.slot(first, 0));
+            menu.slots.set(slot + 1, GameTestCompat.slot(second, 0));
+            menu.slots.set(slot + 2, GameTestCompat.slot(first, 1));
             helper.assertTrue(Containers.inMenu(menu, player).equals(List.of(Storage.block(first), Storage.block(second))),
                     "Each physical inventory appears once in first-slot order");
             int start = allRecords(helper).size();
@@ -227,6 +226,8 @@ public final class ContainerGameTests {
 
         BlockPos firstPos = new BlockPos(1, 1, 5);
         BlockPos secondPos = firstPos.east();
+        // The player must face across the east-west pair for vanilla to join it.
+        player.setYRot(helper.getTestRotation().rotate(Direction.SOUTH).toYRot());
         placeOnFloor(helper, player, firstPos, (BlockItem) Items.CHEST);
         placeOnFloor(helper, player, secondPos, (BlockItem) Items.CHEST);
         helper.assertTrue(helper.getLevel().getBlockState(helper.absolutePos(firstPos)).getValue(ChestBlock.TYPE)
