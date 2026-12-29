@@ -1,7 +1,5 @@
 package com.chestlogger.mixin;
 
-import com.chestlogger.ChestLoggerCsv;
-import com.chestlogger.InventorySnapshot;
 import com.chestlogger.StorageAudit;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -18,17 +16,15 @@ public abstract class StoragePacketMixin {
     @WrapMethod(method = "handleContainerButtonClick")
     private void chestlogger$button(ServerboundContainerButtonClickPacket packet, Operation<Void> original) {
         if (!player.level().getServer().isSameThread()) { original.call(packet); return; }
-        var before = InventorySnapshot.capture(player.containerMenu, player);
-        try (var ignored = StorageAudit.suspend()) {
-            try { original.call(packet); } finally { ChestLoggerCsv.changed(player, before); }
+        try (var scope = StorageAudit.menu(player.containerMenu, player)) {
+            original.call(packet);
         }
     }
     @WrapMethod(method = "handlePlaceRecipe")
     private void chestlogger$recipe(ServerboundPlaceRecipePacket packet, Operation<Void> original) {
         if (!player.level().getServer().isSameThread()) { original.call(packet); return; }
-        var before = InventorySnapshot.capture(player.containerMenu, player);
-        try (var ignored = StorageAudit.suspend()) {
-            try { original.call(packet); } finally { ChestLoggerCsv.changed(player, before); }
+        try (var scope = StorageAudit.menu(player.containerMenu, player)) {
+            original.call(packet);
         }
     }
 }

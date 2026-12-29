@@ -20,8 +20,8 @@ public abstract class StorageMinecartPlacementMixin {
     private boolean chestlogger$placed(ServerLevel level, Entity entity, Operation<Boolean> original,
                                        @Local(argsOnly = true) UseOnContext context) {
         boolean added = original.call(level, entity);
-        var storage = Storage.entity(entity);
-        if (added && storage != null && context.getPlayer() instanceof ServerPlayer player) {
+        var storage = added && ChestLoggerCsv.isLogging() ? Storage.entity(entity) : null;
+        if (storage != null && context.getPlayer() instanceof ServerPlayer player) {
             ChestLoggerCsv.placedEntity(player, storage);
         }
         return added;
