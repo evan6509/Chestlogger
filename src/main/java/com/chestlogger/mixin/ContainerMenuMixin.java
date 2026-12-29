@@ -1,7 +1,6 @@
 package com.chestlogger.mixin;
 
-import com.chestlogger.ChestLoggerCsv;
-import com.chestlogger.InventorySnapshot;
+import com.chestlogger.StorageAudit;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerPlayer;
@@ -19,13 +18,8 @@ public abstract class ContainerMenuMixin {
             original.call(slot, button, input, player);
             return;
         }
-        var before = InventorySnapshot.capture((AbstractContainerMenu) (Object) this, serverPlayer);
-        try (var ignored = com.chestlogger.StorageAudit.suspend()) {
-            try {
-                original.call(slot, button, input, player);
-            } finally {
-                ChestLoggerCsv.changed(serverPlayer, before);
-            }
+        try (var scope = StorageAudit.menu((AbstractContainerMenu) (Object) this, serverPlayer)) {
+            original.call(slot, button, input, player);
         }
     }
 }

@@ -1,9 +1,47 @@
 """Validate the server edition when preparing or checking a combined release."""
 import os
 from pathlib import Path
+import re
 from zipfile import ZipFile
 
+from jvm_class import inspect_class
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / "server-plugin/src"
 FILENAME = "chestlogger-csv-server.jar"
+ENTRYPOINT = "com/chestlogger/plugin/ChestLogger.class"
+
+
+def verify_server_plugin(archive):
+    names = set(archive.namelist())
+    if len(names) != len(archive.infolist()) or archive.testzip() or "plugin.yml" not in names:
+        raise ValueError("Invalid or duplicate server plugin entries")
+
+    # Gradle only substitutes the plugin version. Check the full descriptor so a
+    # second YAML key cannot override the expected name or main class.
+    template = (PLUGIN / "main/resources/plugin.yml").read_text()
+    pattern = re.escape(template).replace(re.escape("${version}"), r"[0-9]+\.[0-9]+\.[0-9]+")
+    if not re.fullmatch(pattern, archive.read("plugin.yml").decode()):
+        raise ValueError("Server plugin descriptor does not match plugin.yml")
+
+    required = {ENTRYPOINT}
+    # The plugin packages its own sources, the Paper adapter and the shared CSV package.
+    for root, package in ((PLUGIN / "main/java", "plugin"), (PLUGIN / "paper/java", "plugin"),
+                          (ROOT / "src/main/java", "csv")):
+        required.update(source.relative_to(root).with_suffix(".class").as_posix()
+                        for source in (root / "com/chestlogger" / package).glob("*.java"))
+    for filename in sorted(names):
+        if not filename.startswith("com/chestlogger/") or not filename.endswith(".class"):
+            continue
+        parent = "org/bukkit/plugin/java/JavaPlugin" if filename == ENTRYPOINT else None
+        references, methods = inspect_class(archive.read(filename), filename, expected_superclass=parent)
+        required.update(name + ".class" for name in references if name.startswith("com/chestlogger/"))
+        if filename == ENTRYPOINT and ("onEnable", "()V", False) not in methods:
+            raise ValueError("Missing ChestLogger.onEnable entrypoint")
+    missing = required - names
+    if missing:
+        raise ValueError(f"Missing server plugin classes: {sorted(missing)}")
 
 
 def server_assets(directory):
@@ -14,10 +52,5 @@ def server_assets(directory):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing server plugin {path}")
     with ZipFile(path) as archive:
-        descriptor = archive.read("plugin.yml").decode().splitlines()
-        if archive.testzip() or "name: ChestLoggerCSV" not in descriptor:
-            raise ValueError(f"Invalid server plugin {path}")
-        main, = [line.split(":", 1)[1].strip() for line in descriptor if line.startswith("main:")]
-        if main.replace(".", "/") + ".class" not in archive.namelist():
-            raise ValueError(f"Missing plugin entrypoint in {path}")
+        verify_server_plugin(archive)
     return [path]

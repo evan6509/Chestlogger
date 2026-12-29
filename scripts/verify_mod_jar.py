@@ -8,10 +8,53 @@ from server_asset import server_assets
 import sys
 from zipfile import ZipFile
 
+from jvm_class import inspect_class
 from release_version import parse_version, properties
 
 
-TARGETS = json.loads((Path(__file__).resolve().parents[1] / "targets.json").read_text())
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = json.loads((ROOT / "targets.json").read_text())
+RESOURCES = ROOT / "src/main/resources"
+COMMAND_MIXIN = "com/chestlogger/mixin/StorageCommandMixin.class"
+OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"
+
+
+def verify_contents(jar, names, metadata, target):
+    # The archive cannot define its own required entrypoints, mixins or class inventory.
+    source = json.loads((RESOURCES / "fabric.mod.json").read_text())
+    for field in ("schemaVersion", "environment", "entrypoints", "mixins"):
+        # JSON true and 1.0 compare equal to the integer schema version in Python.
+        if type(metadata.get(field)) is not type(source[field]) or metadata[field] != source[field]:
+            raise ValueError(f"JAR field {field} does not match fabric.mod.json")
+    required = {"LICENSE", "NOTICE", COMMAND_MIXIN}
+    required.update(name.replace(".", "/") + ".class" for name in source["entrypoints"]["main"])
+    for config in source["mixins"]:
+        mixins = json.loads((RESOURCES / config).read_text())
+        if config not in names or json.loads(jar.read(config)) != mixins:
+            raise ValueError(f"JAR mixin configuration does not match {config}")
+        required.update((mixins["package"] + "." + name).replace(".", "/") + ".class"
+                        for name in mixins["mixins"])
+
+    root = ROOT / "src/main/java"
+    expected_handler = (f"(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;{OPERATION})V", False)
+    required.update(path.relative_to(root).with_suffix(".class").as_posix()
+                    for path in root.rglob("*.java"))
+
+    # CONSTANT_Class entries include nested helpers that have no separate source file.
+    for filename in sorted(names):
+        if not filename.startswith("com/chestlogger/") or not filename.endswith(".class"):
+            continue
+        references, methods = inspect_class(jar.read(filename), filename)
+        required.update(name + ".class" for name in references if name.startswith("com/chestlogger/"))
+        if filename == COMMAND_MIXIN:
+            handlers = [(desc, static) for name, desc, static in methods if name == "chestlogger$command"]
+            if handlers != [expected_handler]:
+                raise ValueError(f"Wrong StorageCommandMixin handler for Minecraft {target}: {handlers}")
+        if filename == "com/chestlogger/ChestLoggerCsv.class" and ("onInitialize", "()V", False) not in methods:
+            raise ValueError("Missing ChestLoggerCsv.onInitialize entrypoint")
+    missing = required - names
+    if missing:
+        raise ValueError(f"Missing release files: {sorted(missing)}")
 
 
 def verify(directory, version=None, target=None, *, paired=False):
@@ -31,6 +74,11 @@ def verify(directory, version=None, target=None, *, paired=False):
     with ZipFile(jars[0]) as jar:
         if jar.testzip() is not None:
             raise ValueError("JAR failed its ZIP integrity check")
+        names = set(jar.namelist())
+        if len(names) != len(jar.infolist()):
+            raise ValueError("Duplicate entries in release JAR")
+        if "fabric.mod.json" not in names:
+            raise ValueError("Missing fabric.mod.json")
         metadata = json.loads(jar.read("fabric.mod.json"))
         if metadata["id"] != "chestlogger_csv" or metadata["version"] != full_version:
             raise ValueError("JAR mod identity or embedded version does not match this build")
@@ -40,18 +88,9 @@ def verify(directory, version=None, target=None, *, paired=False):
                     "fabric-api": ">=" + TARGETS[target]["api_min"], "java": ">=25"}
         if metadata["depends"] != expected:
             raise ValueError("JAR dependency constraints do not match the pinned target")
-        if any("test" in name.lower() for name in jar.namelist()):
+        if any("test" in name.lower() for name in names):
             raise ValueError("Test classes or resources are included in the installable JAR")
-        mixins = json.loads(jar.read("chestlogger-csv.mixins.json"))
-        classes = ["com/chestlogger/ChestLoggerCsv.class", "LICENSE", "NOTICE"]
-        classes += [mixins["package"].replace(".", "/") + "/" + name.replace(".", "/") + ".class"
-                    for name in mixins["mixins"]]
-        missing = set(classes) - set(jar.namelist())
-        if missing:
-            raise ValueError(f"Missing release files: {sorted(missing)}")
-        if any(name.endswith("Tests.class") or name.startswith("com/chestlogger/ContainerGameTests")
-               for name in jar.namelist()):
-            raise ValueError("Test classes are included in the installable JAR")
+        verify_contents(jar, names, metadata, target)
     return jars[0], metadata
 
 

@@ -1,20 +1,22 @@
 # Command audit performance
 
 The command wrapper audits every loaded, tracked inventory, including commands
-implemented by other mods. This document records the supported measured envelope;
-it does not infer the storage count or command rate of a live server.
+implemented by other mods. The archived results below apply to the historical
+Minecraft 26.2 harness and production code at `fd6ef9be3b958c328a6aa04e228c7d80c1dba2c3`.
+Changes to the harness, snapshot cache and transaction handling require a new
+measurement before applying those numbers to a current build.
 
 ## Reproduce
 
 Use Java 25 on a desktop with no competing builds or game server:
 
 ```sh
-./gradlew --no-daemon --max-workers=1 runCommandBenchmark \
+./gradlew --no-daemon --max-workers=1 -Pminecraft_target=26.2 runCommandBenchmark \
   -PbenchmarkOutput=build/command-benchmark-local
 python3 scripts/check_command_benchmark.py build/command-benchmark-local
 ```
 
-This starts a disposable Fabric GameTest server under `build/command-benchmark-server`.
+This starts a disposable Fabric GameTest server under `build/26.2/command-benchmark-server` on current builds.
 It does not connect to a live world. The benchmark is opt-in; ordinary `build`
 and `runGametest` have no wall-clock assertions. Test and benchmark classes stay
 outside the installable JAR. The checker deliberately uses **gross command service
@@ -33,11 +35,10 @@ settling snapshot as its before state, giving **2 × N × 27 slots**. The separa
 end-of-tick fallback reads
 **N × 27 slots**. Neither scan loads chunks or generates unopened loot. Mutation
 notifications during a command can cause further observations. Reentrant
-`performCommand` calls also prepare scopes and scan again. Minecraft queues their
-command bodies in the outer execution context; those bodies can execute after
-the reentrant wrapper has returned but before the outer wrapper closes. Vanilla
-`execute run` also executes within that enclosing audit. Explicit nested audit
-scopes settle parent deltas at their boundary and preserve their own actors.
+`performCommand` calls also prepare scopes and scan again. Minecraft can run
+queued bodies after the submitting wrapper returns. The current code carries
+the submitter into that work. Executing outside the submitting scope or under
+a different actor triggers additional scans at the execution boundary. Ordinary `execute as` retains the original submitter.
 
 Before optimization, every snapshot allocated a map and a count-normalized stack
 key for every populated slot, even when nothing changed. Each of two command
@@ -164,14 +165,21 @@ python3 scripts/check_command_benchmark.py docs/benchmarks/command-audit/after-4
 python3 scripts/check_command_benchmark.py docs/benchmarks/command-audit/after-5
 ```
 
-To remeasure the baseline in a disposable copy of this commit, reverse only
-the archived production patch, leaving the exact benchmark harness in place:
+For an exact historical comparison, export the pinned revision to a temporary
+directory. The first run uses the archived optimized implementation. Reverse
+the production patch there for the baseline, keeping the same harness.
 
 ```sh
-gzip -dc docs/benchmarks/command-audit/after-5/production.patch.gz | git apply --reverse
-# Then run the benchmark command above with a distinct benchmarkOutput directory.
+fixture=$(mktemp -d)
+git archive fd6ef9be3b958c328a6aa04e228c7d80c1dba2c3 | tar -x -C "$fixture"
+(
+  set -e
+  cd "$fixture"
+  ./gradlew --no-daemon --max-workers=1 runCommandBenchmark -PbenchmarkOutput=build/optimized
+  gzip -dc docs/benchmarks/command-audit/after-5/production.patch.gz | git apply --reverse
+  ./gradlew --no-daemon --max-workers=1 runCommandBenchmark -PbenchmarkOutput=build/baseline
+)
 ```
-
 
 ## Optimization and correctness boundary
 
@@ -182,16 +190,19 @@ Building totals still makes private count-normalized `ItemKey` copies. Minecraft
 `ensureMapOwnership()` replaces that backing map before set/remove/apply/restore/
 clear operations. Read-only accessors expose the source component map and patch
 identity without allocating or modifying them. With the same stack, its item and
-component prototype are final; a changed stack reference always rebuilds. Thus a
-patch identity is an exact change token, not a component hash. Silent count and
-component edits remain detectable. Even a logically equal replacement can rebuild;
-the exact item/component diff still prevents false movement rows.
+component prototype are final. A patch change invalidates the normalized key.
+For named items, the cache compares the explicit custom name against a detached
+copy. The copy includes siblings, translated text arguments, hover text and
+entity names and explicit names on items shown in hover events. Other component
+values and custom mod contents still rely on Minecraft's immutability contract.
 
 Equal states reuse immutable totals and `InventoryDiff` returns immediately when
 both snapshots are the same map. Scope preparation reuses its settling snapshot
 as the before state; suspended or unavailable observations retain explicit capture.
-Command selection, mutation hooks, source attribution, and removal/loot behavior
-are unchanged. There is no command-name filter or skipped modded command path.
+The logger visits every command, including commands registered by other mods.
+It reuses storage adapters while the inventory identity is stable. One event
+shares a formatted timestamp and one successful hopper item encoding per
+registry. Appends still flush synchronously, so slow storage can delay ticks.
 
 The cache retains stack references, saved counts, and immutable patch identities
 in arrays alongside the existing normalized keys. It belongs to `Storage` and is
@@ -209,7 +220,7 @@ explicit nested scopes with distinct actors, Minecraft's queued nested commands,
 and `fill`/`clone` inventory removal. These complement the existing storage,
 private inventory, resizing, hopper, destruction, loot, and failure-path tests.
 
-## Supported envelope and validation
+## Historical envelope and validation
 
 On this desktop/JDK/heap, stable vanilla 27-slot storage is measured within the
 budgets at 1,000 inventories with the specified 7-slot mixture and 10 ordinary
@@ -230,8 +241,7 @@ Opaque custom inventories or code bypassing that contract are outside this claim
 Before production changes, the deterministic unchanged-snapshot test failed;
 command attribution tests passed. The two-read regression then failed against
 the cache-only implementation before preparation was optimized. Both now pass.
-The final focused suite passes all eight tests, including same-count item/component
-changes and bulk component APIs. Full validation passed on Java 25:
+Run the current focused and full suites on Java 25 with these commands.
 
 ```sh
 ./gradlew --no-daemon --max-workers=1 runGametest \
