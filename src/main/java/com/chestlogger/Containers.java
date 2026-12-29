@@ -17,6 +17,7 @@ public final class Containers {
     private Containers() { }
 
     public static List<Storage> inMenu(AbstractContainerMenu menu, ServerPlayer player) {
+        if (player.isRemoved()) return List.of();
         if (StorageAudit.find(player.getEnderChestInventory()) == null) StorageAudit.track(Storage.ender(player));
         // Inspect every slot on every action. Mods can replace a slot without resizing the menu.
         var found = new ArrayList<Storage>();
