@@ -111,8 +111,13 @@ final class AuditListener implements Listener, AutoCloseable {
         var initiator = event.getInitiator() == event.getSource() ? sources : destinations;
         if (hopper(initiator)) {
             // A double source does not expose the slot or physical half that supplied the item.
-            if (event.getSource() instanceof DoubleChestInventory && sources.size() != 2) return;
-            changes.transfer(sources, destinations, event.getItem());
+            if (event.getSource() instanceof DoubleChestInventory && sources.size() != 2) {
+                // Keep the unresolved loss out of any pending player claim on the visible half.
+                changes.transfer(sources, List.of(), event.getItem());
+                return;
+            }
+            changes.transfer(sources, destinations, event.getItem(),
+                    event.getDestination() instanceof DoubleChestInventory && destinations.size() != 2);
         } else if (initiator.size() == 1 && initiator.getFirst().site().type().equals("minecraft:dropper")) {
             var automatic = new Action(null, null, null, null);
             changes.observe(sources, automatic);

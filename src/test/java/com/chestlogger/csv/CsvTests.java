@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,8 @@ public final class CsvTests {
         check(InventoryDiff.between(Map.of("diamond", 3), Map.of("diamond", 3)).isEmpty(), "No false change");
 
         Path folder = Files.createTempDirectory("chestlogger-csv-tests-");
+        headerEndings(folder.resolve("header.csv"));
+        hopperRestarts(folder.resolve("hopper.csv"));
         Path path = folder.resolve("ChestLog/chestlog.csv");
         String unusual = "Diamonds, \"rare\"\r\nUnicode: 日本語 💎";
         try (CsvFile file = new CsvFile(path)) {
@@ -145,7 +148,81 @@ public final class CsvTests {
             check(failures.isEmpty(), "Concurrent writes succeeded");
         }
         check(parse(concurrent).size() == 101, "Concurrent records are intact");
-        System.out.println("CSV checks passed: deltas, escaping, Unicode, formulas, flush, restart, malformed records, large fields, concurrent appends.");
+        System.out.println("CSV checks passed: deltas, escaping, Unicode, formulas, flush, restart, headers, hopper pairs, malformed records, large fields, concurrent appends.");
+    }
+
+    private static void headerEndings(Path path) throws Exception {
+        for (String header : List.of(CsvFile.HEADER, CsvFile.LEGACY_HEADER)) {
+            String record = "valid" + ",".repeat(header.split(",").length - 1) + "\n";
+            for (String bom : List.of("", "\uFEFF")) {
+                Files.writeString(path, bom + header + "\r" + record);
+                expectRejected(path);
+                Files.writeString(path, bom + header + "\r");
+                expectRejected(path);
+            }
+        }
+        // A readLine() implementation would reach the invalid UTF-8 far past the header.
+        Files.writeString(path, CsvFile.HEADER + "x".repeat(256 * 1024));
+        Files.write(path, new byte[] { (byte) 0xFF }, StandardOpenOption.APPEND);
+        check(expectRejected(path).getMessage().contains("CSV header"), "Stop at the first extra header character");
+    }
+
+    private static void hopperRestarts(Path path) throws Exception {
+        // Keep just the first complete record of a real two-row write, including quoted newlines.
+        String event = "transfer, \"one\"\r\n💎";
+        var remove = row(event);
+        remove.set(12, CsvCell.text("HOPPER_REMOVE"));
+        remove.set(13, CsvCell.text("minecraft:diamond"));
+        remove.set(14, CsvCell.text("Vault, \"rare\"\r\n日本語"));
+        remove.set(15, CsvCell.number(2));
+        remove.set(16, CsvCell.number(-2));
+        var add = new ArrayList<>(remove);
+        add.set(12, CsvCell.text("HOPPER_ADD"));
+        add.set(16, CsvCell.number(2));
+        try (var file = new CsvFile(path)) { file.append(List.of(remove, add)); }
+        String complete = Files.readString(path);
+        int cut = complete.lastIndexOf(CsvCell.text(event).encoded());
+        try (var file = Files.newByteChannel(path, StandardOpenOption.WRITE)) {
+            file.truncate(complete.substring(0, cut).getBytes(StandardCharsets.UTF_8).length);
+        }
+        check(parse(path).size() == 2, "Crash leaves a header and one structurally valid row");
+        check(expectRejected(path).getMessage().contains("CSV record 2 has HOPPER_REMOVE"),
+                "Report the orphaned removal by its logical record number");
+
+        for (String header : List.of(CsvFile.HEADER, CsvFile.LEGACY_HEADER)) {
+            int columns = header.split(",").length;
+            String prefix = header + "\n";
+            String start = "event" + ",".repeat(12);
+            String end = ",".repeat(columns - 17) + "\n";
+            String first = start + "\"HOPPER_REMOVE\",minecraft:stone,,3,\"-3\"" + end;
+            String second = "\"event\"" + ",".repeat(12) + "\"HOPPER_ADD\",minecraft:stone,,\"3\",3" + end;
+            String other = start + "HOPPER_REMOVE_EXTRA,,\"HOPPER_ADD\",," + end;
+            // Matching identifiers on both sides still need to identify a transfer and an item.
+            for (String blank : List.of("", " \t ", "\u2003", "\u00a0")) {
+                Files.writeString(path, prefix + (first + second).replace("event", blank));
+                check(expectRejected(path).getMessage().contains("no hopper event ID"), "Blank hopper event");
+                Files.writeString(path, prefix + (first + second).replace("minecraft:stone", blank));
+                check(expectRejected(path).getMessage().contains("no hopper item ID"), "Blank hopper item");
+            }
+            for (String broken : List.of(first, second, first + other, first + first + second,
+                    first + second + first, first + second.replace("event", "other"),
+                    first + second.replace("event", "ev\"\"ent"),
+                    first + second.replace("stone", "sand"), first + second.replace("\"3\",3", "2,2"),
+                    first + second.replace("\"3\",3", "3,-3"), first + second.replace("\"3\",3", "2,3"),
+                    first + second.replace("\"3\",3", "3,2147483648"),
+                    first + second.replace("\"3\",3", "3,invalid"))) {
+                Files.writeString(path, prefix + broken);
+                expectRejected(path);
+            }
+            // Several destinations can share an ID. Plugin batches can also include unrelated changes.
+            Files.writeString(path, prefix + first + second + first + second + other + ",".repeat(columns - 1) + "\n");
+            try (var file = new CsvFile(path)) { file.append(List.of(remove, add)); }
+            try (var ignored = new CsvFile(path)) { }
+            var records = parse(path);
+            check(records.size() == 9 && records.get(5).get(12).equals("HOPPER_REMOVE_EXTRA")
+                    && records.get(6).stream().allMatch(String::isEmpty) && records.get(8).getFirst().equals(event),
+                    "Complete pairs, unknown actions, and empty cells survive migration and restart");
+        }
     }
 
     private static List<CsvCell> row(String first) {
@@ -155,12 +232,18 @@ public final class CsvTests {
         return cells;
     }
 
-    private static void expectRejected(Path path) throws Exception {
+    private static IOException expectRejected(Path path) throws Exception {
         byte[] original = Files.readAllBytes(path);
+        IOException rejection;
         try (CsvFile ignored = new CsvFile(path)) {
             throw new AssertionError("Malformed CSV must be rejected");
-        } catch (IOException expected) { }
+        } catch (IOException expected) { rejection = expected; }
         check(java.util.Arrays.equals(original, Files.readAllBytes(path)), "Rejected file left untouched");
+        try (var files = Files.list(path.getParent())) {
+            check(files.noneMatch(file -> file.getFileName().toString().startsWith(path.getFileName() + ".schema21-")),
+                    "Rejected file must not be migrated");
+        }
+        return rejection;
     }
 
     public static void check(boolean condition, String message) {
