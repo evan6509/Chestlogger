@@ -10,7 +10,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.block.Blocks;
@@ -29,6 +28,18 @@ import java.util.UUID;
 public final class ChestLoggerCsv implements ModInitializer {
     public static final Logger LOGGER = LoggerFactory.getLogger("chestlogger_csv");
     private static CsvFile log;
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+    /** Reuse immutable values across every row in the same flushed action. */
+    private record Stamp(CsvCell id, CsvCell timestamp, CsvCell date, CsvCell time, CsvCell zone) {
+        static Stamp now() {
+            var now = ZonedDateTime.now().withNano(0);
+            return new Stamp(CsvCell.text(UUID.randomUUID().toString()),
+                    CsvCell.text(now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)),
+                    CsvCell.text(now.toLocalDate().toString()), CsvCell.text(now.format(CLOCK)),
+                    CsvCell.text(now.getZone().getId()));
+        }
+    }
 
     @Override
     public void onInitialize() {
@@ -52,12 +63,12 @@ public final class ChestLoggerCsv implements ModInitializer {
         finally { log = null; StorageAudit.clear(); }
     }
 
-    public static void opened(ServerPlayer player, AbstractContainerMenu menu) {
-        event(player, Containers.inMenu(menu, player), "OPEN", null);
+    public static void opened(ServerPlayer player, List<Storage> stores) {
+        event(player, stores, "OPEN", null);
     }
 
-    public static void closed(ServerPlayer player, AbstractContainerMenu menu) {
-        event(player, Containers.inMenu(menu, player), "CLOSE", null);
+    public static void closed(ServerPlayer player, List<Storage> stores) {
+        event(player, stores, "CLOSE", null);
     }
 
     public static boolean isLogging() { return log != null; }
@@ -65,16 +76,15 @@ public final class ChestLoggerCsv implements ModInitializer {
     public static void hopperTransferred(Storage source,
                                          Map<Storage, Integer> additions, ItemStack item) {
         if (log == null) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
         // All rows describe the same stack. Its components may change between transfers.
         var transfer = new HopperItemData();
         for (var entry : additions.entrySet()) {
             var destination = entry.getKey();
             int quantity = entry.getValue();
-            rows.add(row(null, source, eventId, time, "HOPPER_REMOVE", item, -quantity, destination, transfer));
-            rows.add(row(null, destination, eventId, time, "HOPPER_ADD", item, quantity, source, transfer));
+            rows.add(row(null, source, stamp, "HOPPER_REMOVE", item, -quantity, destination, transfer));
+            rows.add(row(null, destination, stamp, "HOPPER_ADD", item, quantity, source, transfer));
         }
         write(rows);
     }
@@ -82,20 +92,19 @@ public final class ChestLoggerCsv implements ModInitializer {
     public static void changed(ServerPlayer player,
             Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
         if (log == null || before.isEmpty()) return;
-        ZonedDateTime time = null;
-        String eventId = null;
+        Stamp stamp = null;
         List<List<CsvCell>> rows = null;
         for (var entry : before.entrySet()) {
             var container = entry.getKey();
+            if (!StorageAudit.tracked(container)) continue;
             var after = container.contents();
             if (after == null) continue;
             for (var change : InventoryDiff.between(entry.getValue(), after)) {
                 if (rows == null) {
-                    time = ZonedDateTime.now();
-                    eventId = UUID.randomUUID().toString();
+                    stamp = Stamp.now();
                     rows = new ArrayList<>();
                 }
-                rows.add(row(player, container, eventId, time, change.delta() > 0 ? "ADD" : "REMOVE",
+                rows.add(row(player, container, stamp, change.delta() > 0 ? "ADD" : "REMOVE",
                         change.item().stack(), change.delta(), null));
             }
             // A failed append disables logging and clears all acknowledged state.
@@ -110,18 +119,17 @@ public final class ChestLoggerCsv implements ModInitializer {
         var level = context.getLevel();
         var placed = StorageAudit.track(Storage.block(level.getBlockEntity(pos)));
         if (placed == null) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
-        rows.add(row(player, placed, eventId, time, "PLACE", null, 0, null));
+        rows.add(row(player, placed, stamp, "PLACE", null, 0, null));
         if (level.getBlockState(pos).is(Blocks.HOPPER)
                 && Storage.block(level.getBlockEntity(pos.above())) != null) {
             // The directly affected physical half is enough; duplicating it inflates query totals.
-            rows.add(row(player, Storage.block(level.getBlockEntity(pos.above())), eventId, time, "HOPPER_PLACED_BELOW", null, 0, placed));
+            rows.add(row(player, Storage.block(level.getBlockEntity(pos.above())), stamp, "HOPPER_PLACED_BELOW", null, 0, placed));
         }
         var contents = placed.contents();
         if (contents != null) for (var entry : contents.entrySet()) {
-            rows.add(row(player, placed, eventId, time, "PLACE_CONTENTS", entry.getKey().stack(), entry.getValue(), null));
+            rows.add(row(player, placed, stamp, "PLACE_CONTENTS", entry.getKey().stack(), entry.getValue(), null));
         }
         write(rows);
         StorageAudit.acknowledge(placed);
@@ -133,11 +141,10 @@ public final class ChestLoggerCsv implements ModInitializer {
         if (log == null || before == null || after == null) return;
         var changes = InventoryDiff.between(before, after);
         if (changes.isEmpty()) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
         for (var change : changes) {
-            rows.add(row(player, storage, eventId, time, prefix + (change.delta() > 0 ? "ADD" : "REMOVE"),
+            rows.add(row(player, storage, stamp, prefix + (change.delta() > 0 ? "ADD" : "REMOVE"),
                     change.item().stack(), change.delta(), null));
         }
         write(rows);
@@ -145,13 +152,12 @@ public final class ChestLoggerCsv implements ModInitializer {
 
     public static void placedEntity(ServerPlayer player, Storage storage) {
         if (log == null) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
-        rows.add(row(player, storage, eventId, time, "PLACE", null, 0, null));
+        rows.add(row(player, storage, stamp, "PLACE", null, 0, null));
         var contents = storage.contents();
         if (contents != null) for (var entry : contents.entrySet()) {
-            rows.add(row(player, storage, eventId, time, "PLACE_CONTENTS", entry.getKey().stack(), entry.getValue(), null));
+            rows.add(row(player, storage, stamp, "PLACE_CONTENTS", entry.getKey().stack(), entry.getValue(), null));
         }
         write(rows);
         StorageAudit.acknowledge(storage);
@@ -160,12 +166,11 @@ public final class ChestLoggerCsv implements ModInitializer {
     public static void destroyed(ServerPlayer player, Storage storage,
             Map<InventorySnapshot.ItemKey, Integer> contents, String action) {
         if (log == null) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
-        rows.add(row(player, storage, eventId, time, action, null, 0, null));
+        rows.add(row(player, storage, stamp, action, null, 0, null));
         if (contents != null) for (var entry : contents.entrySet()) {
-            rows.add(row(player, storage, eventId, time, action + "_CONTENTS", entry.getKey().stack(), -entry.getValue(), null));
+            rows.add(row(player, storage, stamp, action + "_CONTENTS", entry.getKey().stack(), -entry.getValue(), null));
         }
         write(rows);
     }
@@ -173,11 +178,10 @@ public final class ChestLoggerCsv implements ModInitializer {
     private static void event(ServerPlayer player, List<Storage> containers,
                               String action, Storage related) {
         if (log == null || containers.isEmpty()) return;
-        ZonedDateTime time = ZonedDateTime.now();
-        String eventId = UUID.randomUUID().toString();
+        Stamp stamp = Stamp.now();
         List<List<CsvCell>> rows = new ArrayList<>();
         for (var container : containers) {
-            rows.add(row(player, container, eventId, time, action, null, 0, related));
+            rows.add(row(player, container, stamp, action, null, 0, related));
         }
         write(rows);
     }
@@ -202,23 +206,19 @@ public final class ChestLoggerCsv implements ModInitializer {
     }
 
     private static List<CsvCell> row(ServerPlayer player, Storage container,
-                                    String eventId, ZonedDateTime time, String action,
+                                    Stamp stamp, String action,
                                     ItemStack item, int delta, Storage related) {
-        return row(player, container, eventId, time, action, item, delta, related, null);
+        return row(player, container, stamp, action, item, delta, related, null);
     }
 
     private static List<CsvCell> row(ServerPlayer player, Storage container,
-                                    String eventId, ZonedDateTime time, String action,
+                                    Stamp stamp, String action,
                                     ItemStack item, int delta, Storage related, HopperItemData transfer) {
         var level = container.level();
         BlockPos pos = container.pos();
         String itemData = item == null ? "" : encodeItem(item, level.registryAccess(), transfer);
         return List.of(
-                CsvCell.text(eventId),
-                CsvCell.text(time.withNano(0).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)),
-                CsvCell.text(time.toLocalDate().toString()),
-                CsvCell.text(time.format(DateTimeFormatter.ofPattern("HH:mm:ss"))),
-                CsvCell.text(time.getZone().getId()),
+                stamp.id(), stamp.timestamp(), stamp.date(), stamp.time(), stamp.zone(),
                 CsvCell.text(level.dimension().identifier().toString()),
                 CsvCell.text(container.type()),
                 CsvCell.number(pos.getX()), CsvCell.number(pos.getY()), CsvCell.number(pos.getZ()),

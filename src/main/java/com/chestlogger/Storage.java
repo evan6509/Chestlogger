@@ -68,6 +68,12 @@ public final class Storage {
                 BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString(), entity.getStringUUID(), "");
     }
 
+    /** Reuse this adapter until a mount actually replaces its backing inventory. */
+    Storage current() {
+        if (owner instanceof Entity entity && entityInventory(entity) != inventory) return entity(entity);
+        return this;
+    }
+
     private static Container entityInventory(Entity entity) {
         return entity instanceof Container c ? c
                 : entity instanceof AbstractHorse horse ? ((HorseInventoryAccessor) horse).chestlogger$getInventory()

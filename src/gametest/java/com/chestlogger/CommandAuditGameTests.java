@@ -38,6 +38,16 @@ public final class CommandAuditGameTests {
             net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.invoker()
                     .onEndTick(helper.getLevel().getServer());
             helper.assertTrue(chest.reads == 27, "Regular tick scans once, separately from command overhead");
+
+            state.useLog(null);
+            chest.reads = 0;
+            command(helper, helper.getLevel().getServer().createCommandSourceStack().withSuppressedOutput(), "chestlogger info");
+            var storage = Storage.block(chest);
+            try (var scope = StorageAudit.scope(null, "BREAK", storage)) {
+                StorageAudit.beforeRemoval(storage);
+                StorageAudit.beforeTransfer(chest);
+            }
+            helper.assertTrue(chest.reads == 0, "Disabled logging does no audit reads for commands, removal or transfers");
         }
         helper.succeed();
     }
@@ -72,6 +82,31 @@ public final class CommandAuditGameTests {
         helper.assertTrue(storage.contents().equals(renamed), "Slot rearrangement retains equal inventory totals");
         chest.clearContent();
         helper.assertTrue(storage.contents().isEmpty(), "Clearing an inventory invalidates every slot");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void mutableNamesPreserveOldGroupsAndRefreshUnchangedStacks(GameTestHelper helper) {
+        var cache = new InventorySnapshot.Cache();
+        var left = new ItemStack(Items.DIAMOND, 2);
+        var right = new ItemStack(Items.DIAMOND, 3);
+        var part = Component.literal("diamond");
+        left.set(DataComponents.CUSTOM_NAME, Component.literal("My ").append(part));
+        right.set(DataComponents.CUSTOM_NAME, Component.literal("My ").append(Component.literal("diamond")));
+        var slots = List.of(left, right);
+        var before = cache.contents(slots);
+        var original = before.keySet().iterator().next();
+        part.append(" edited");
+        var split = cache.contents(slots);
+        helper.assertTrue(split.size() == 2 && split.get(original) == 3
+                        && split.equals(InventorySnapshot.contents(slots)),
+                "A sibling edit on an unchanged stack splits duplicate keys");
+        helper.assertTrue(before.get(original) == 5 && original.stack().getCustomName().getString().equals("My diamond"),
+                "History retains the original name and aggregate");
+        right.shrink(1);
+        part.append(" again");
+        helper.assertTrue(cache.contents(slots).equals(InventorySnapshot.contents(slots)),
+                "Refreshing counts also refreshes names on the other slots");
         helper.succeed();
     }
 
@@ -298,7 +333,11 @@ public final class CommandAuditGameTests {
         var cloneRows = newRows(helper, start, from.east());
         helper.assertTrue(count(cloneRows, "COMMAND_CONTENTS", "minecraft:diamond") == 5
                 && cloneRows.stream().anyMatch(r -> r.get("action").equals("COMMAND")), "Clone records replaced storage and its contents");
-        StorageAudit.acknowledge(Storage.block(cloned));
+        helper.assertTrue(count(cloneRows, "COMMAND_ADD", "minecraft:diamond") == 4,
+                "Clone records incoming contents with the destination coordinates");
+        StorageAudit.observe(Storage.block(cloned));
+        helper.assertTrue(newRows(helper, start, from.east()).size() == cloneRows.size(),
+                "Observing the replacement does not duplicate deposits");
         start = allRecords(helper).size();
         command(helper, source, "fill " + xyz(from) + " " + xyz(from.east()) + " minecraft:air");
         var rows = allRecords(helper).subList(start, allRecords(helper).size());
@@ -306,6 +345,210 @@ public final class CommandAuditGameTests {
                 && rows.stream().filter(r -> r.get("action").equals("COMMAND")).count() == 2,
                 "Fill records both removed inventories exactly once");
         helper.succeed();
+    }
+
+    @GameTest
+    public void commandCreatesAndPopulatesNewStorage(GameTestHelper helper) throws IOException {
+        var source = helper.makeMockServerPlayerInLevel();
+        var commandSource = source.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput();
+        var pos = helper.absolutePos(new BlockPos(2, 1, 2));
+        int start = allRecords(helper).size();
+        command(helper, commandSource, "setblock " + xyz(pos)
+                + " minecraft:barrel{Items:[{Slot:0b,id:'minecraft:diamond',count:6}]}");
+        command(helper, commandSource, "clone " + xyz(pos) + " " + xyz(pos) + " " + xyz(pos.east()));
+        for (var target : List.of(pos, pos.east())) {
+            var barrel = (RandomizableContainerBlockEntity) helper.getLevel().getBlockEntity(target);
+            helper.assertTrue(barrel != null && barrel.getItem(0).getCount() == 6, "Storage actually populated");
+            StorageAudit.observe(Storage.block(barrel));
+            var rows = newRows(helper, start, target);
+            helper.assertTrue(rows.size() == 1 && count(rows, "COMMAND_ADD", "minecraft:diamond") == 6
+                    && rows.getFirst().get("player_uuid").equals(source.getStringUUID()), "One attributed incoming deposit: " + rows);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void queuedDifferentActorsKeepTheirOwnMutations(GameTestHelper helper) throws IOException {
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 12));
+        StorageAudit.acknowledge(Storage.block(barrel));
+        var first = helper.makeMockServerPlayerInLevel();
+        var second = helper.makeMockServerPlayerInLevel();
+        var console = helper.getLevel().getServer().createCommandSourceStack().withSuppressedOutput();
+        var commands = helper.getLevel().getServer().getCommands();
+        commands.getDispatcher().register(Commands.literal("audit_test_queued_source").executes(context -> {
+            barrel.getItem(0).shrink(context.getSource().getPlayer() == null ? 4 : 3);
+            return 1;
+        }));
+        commands.getDispatcher().register(Commands.literal("audit_test_queued_parent").executes(context -> {
+            barrel.getItem(0).shrink(1);
+            commands.performPrefixedCommand(second.createCommandSourceStack(), "audit_test_queued_source");
+            commands.performPrefixedCommand(console, "audit_test_queued_source");
+            barrel.getItem(0).shrink(1);
+            return 1;
+        }));
+        int start = allRecords(helper).size();
+        commands.performPrefixedCommand(first.createCommandSourceStack(), "audit_test_queued_parent");
+        StorageAudit.observe(Storage.block(barrel));
+        var rows = newRows(helper, start, barrel.getBlockPos());
+        var totals = new java.util.HashMap<String, Integer>();
+        for (var row : rows) {
+            helper.assertTrue(row.get("action").equals("COMMAND_REMOVE"), "Only withdrawals");
+            totals.merge(row.get("player_uuid"), Integer.valueOf(row.get("quantity")), Integer::sum);
+        }
+        helper.assertTrue(totals.equals(Map.of(first.getStringUUID(), 2, second.getStringUUID(), 3, "", 4)),
+                "Deferred actions retain the submitting source: " + totals);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void commandReplacesThenDestroysContents(GameTestHelper helper) throws IOException {
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 8));
+        StorageAudit.acknowledge(Storage.block(barrel));
+        var player = helper.makeMockServerPlayerInLevel();
+        var commands = helper.getLevel().getServer().getCommands();
+        commands.getDispatcher().register(Commands.literal("audit_test_mutate_destroy").executes(context -> {
+            barrel.setItem(0, new ItemStack(Items.GOLD_INGOT, 2));
+            helper.getLevel().destroyBlock(barrel.getBlockPos(), true);
+            return 1;
+        }));
+        int start = allRecords(helper).size();
+        commands.performPrefixedCommand(player.createCommandSourceStack(), "audit_test_mutate_destroy");
+        var rows = newRows(helper, start, barrel.getBlockPos());
+        helper.assertTrue(rows.size() == 4 && rows.stream().allMatch(row -> row.get("player_uuid").equals(player.getStringUUID()))
+                && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 8
+                && count(rows, "COMMAND_ADD", "minecraft:gold_ingot") == 2
+                && count(rows, "COMMAND_CONTENTS", "minecraft:gold_ingot") == 2, "Destruction reports current contents: " + rows);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void sameBlockLootReplacementOnlyLogsExplicitItems(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        var source = player.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput();
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 7));
+        StorageAudit.acknowledge(Storage.block(barrel));
+        var replace = "setblock " + xyz(barrel.getBlockPos()) + " minecraft:barrel";
+        int start = allRecords(helper).size();
+        command(helper, source, replace + "{LootTable:'minecraft:chests/simple_dungeon',LootTableSeed:12345L}");
+        StorageAudit.observe(Storage.block(barrel));
+        helper.assertTrue(barrel.getLootTable() != null && barrel.getLootTableSeed() == 12345L,
+                "The command installed pending loot on the existing barrel without opening it");
+        command(helper, source, replace + "{Items:[{Slot:0b,id:'minecraft:gold_ingot',count:3}]}");
+        StorageAudit.observe(Storage.block(barrel));
+        helper.assertTrue(barrel.getLootTable() == null && barrel.getItem(0).getCount() == 3, "Explicit contents replaced pending loot");
+        var rows = newRows(helper, start, barrel.getBlockPos());
+        helper.assertTrue(rows.size() == 2 && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 7
+                        && count(rows, "COMMAND_ADD", "minecraft:gold_ingot") == 3
+                        && rows.stream().allMatch(row -> row.get("player_uuid").equals(player.getStringUUID())),
+                "Only explicit contents enter the audit: " + rows);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void nestedCommandSettlesOuterLootReplacement(GameTestHelper helper) throws IOException {
+        var outer = helper.makeMockServerPlayerInLevel();
+        var inner = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 7));
+        StorageAudit.acknowledge(Storage.block(barrel));
+        int start = allRecords(helper).size();
+        try (var scope = StorageAudit.scope(outer, "COMMAND", Storage.block(barrel))) {
+            barrel.clearContent();
+            barrel.setLootTable(net.minecraft.world.level.storage.loot.BuiltInLootTables.SIMPLE_DUNGEON);
+            barrel.setLootTableSeed(12345L);
+            command(helper, inner.createCommandSourceStack().withSuppressedOutput(), "chestlogger info");
+        }
+        StorageAudit.observe(Storage.block(barrel));
+        var rows = newRows(helper, start, barrel.getBlockPos());
+        helper.assertTrue(barrel.getLootTable() != null && barrel.getLootTableSeed() == 12345L
+                        && rows.size() == 1 && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 7
+                        && rows.getFirst().get("player_uuid").equals(outer.getStringUUID()),
+                "Only the outer actor removed the explicit items and the loot stays pending: " + rows);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void commandsSubmittedToBareExecutionContextRetainActors(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        var source = player.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput();
+        var console = helper.getLevel().getServer().createCommandSourceStack().withSuppressedOutput();
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        String replace = "item replace block " + xyz(barrel.getBlockPos()) + " container.0 with minecraft:diamond ";
+        int start = allRecords(helper).size();
+        Commands.executeCommandInContext(console, ignored -> {
+            command(helper, source, replace + "6");
+            command(helper, console, replace + "4");
+        });
+        StorageAudit.observe(Storage.block(barrel));
+        var rows = newRows(helper, start, barrel.getBlockPos());
+        helper.assertTrue(rows.size() == 2 && rows.getFirst().get("player_uuid").equals(player.getStringUUID())
+                        && rows.getLast().get("player_uuid").isEmpty()
+                        && count(rows, "COMMAND_ADD", "minecraft:diamond") == 6
+                        && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 2,
+                "Both deferred commands retain their submitters: " + rows);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void summonedStorageHasAnEmptyCommandBaseline(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        var source = player.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput();
+        var pos = helper.absolutePos(new BlockPos(2, 1, 2));
+        int start = allRecords(helper).size();
+        command(helper, source, "summon minecraft:chest_minecart " + xyz(pos)
+                + " {Items:[{Slot:0b,id:'minecraft:diamond',count:9}]}");
+        var carts = helper.getLevel().getEntitiesOfClass(net.minecraft.world.entity.vehicle.minecart.AbstractMinecartContainer.class,
+                new net.minecraft.world.phys.AABB(pos).inflate(0.5));
+        helper.assertTrue(carts.size() == 1 && carts.getFirst().getItem(0).getCount() == 9, "Summoned a populated minecart");
+        var cart = carts.getFirst();
+        StorageAudit.observe(Storage.entity(cart));
+        var all = allRecords(helper);
+        var rows = all.subList(start, all.size()).stream().filter(r -> r.get("entity_uuid").equals(cart.getStringUUID())).toList();
+        helper.assertTrue(rows.size() == 1 && rows.getFirst().get("player_uuid").equals(player.getStringUUID())
+                && count(rows, "COMMAND_ADD", "minecraft:diamond") == 9, "One deposit for a summoned vehicle: " + rows);
+        helper.succeed();
+    }
+
+    @GameTest(maxTicks = 50)
+    public void killCommandRetainsMountActorThroughDelayedRemoval(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        var source = player.createCommandSourceStack().withPermission(PermissionSet.ALL_PERMISSIONS).withSuppressedOutput();
+        var level = helper.getLevel();
+        var donkey = net.minecraft.world.entity.EntityTypes.DONKEY.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        donkey.setPos(net.minecraft.world.phys.Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2))));
+        level.addFreshEntity(donkey);
+        helper.assertTrue(donkey.getSlot(499).set(new ItemStack(Items.CHEST)), "Attached cargo chest");
+        var inventory = ((com.chestlogger.mixin.HorseInventoryAccessor) donkey).chestlogger$getInventory();
+        inventory.setItem(1, new ItemStack(Items.EMERALD, 4));
+        StorageAudit.acknowledge(Storage.entity(donkey));
+        int start = allRecords(helper).size();
+        command(helper, source, "kill " + donkey.getStringUUID());
+        helper.assertTrue(donkey.isDeadOrDying(), "The command killed the mount");
+        helper.runAfterDelay(24, () -> {
+            try {
+                var all = allRecords(helper);
+                var rows = all.subList(start, all.size()).stream()
+                        .filter(row -> row.get("entity_uuid").equals(donkey.getStringUUID())).toList();
+                helper.assertTrue(donkey.isRemoved() && rows.size() == 2
+                                && count(rows, "COMMAND_CONTENTS", "minecraft:emerald") == 4
+                                && rows.stream().allMatch(row -> row.get("player_uuid").equals(player.getStringUUID())),
+                        "One command removal with the issuer and cargo: " + rows);
+                helper.succeed();
+            } catch (IOException e) { throw new java.io.UncheckedIOException(e); }
+        });
     }
 
     private static void command(GameTestHelper helper, CommandSourceStack source, String command) {
