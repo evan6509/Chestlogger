@@ -24,6 +24,12 @@ records evidence; it does not lock inventories or decide whether access is theft
 | Command changes/removals | Commands could bypass menu and break hooks. | Command scopes capture loaded storage changes and removals. A native `/item replace block` test checks player attribution. Console sources remain blank. |
 | Dropper/dispenser, processing, mob or mod automation | Other automatic changes bypassed hopper/menu hooks. | Change notifications and an end-of-tick inventory comparison emit `STORAGE_ADD`/`STORAGE_REMOVE`. Native dropper transfer and furnace smelting tests check the deltas; no open-menu player is blamed. |
 | Silent stack mutation | `ItemStack.shrink` can bypass `setChanged`. | Loaded inventories are compared at the end of each server tick; a silent-shrink test verifies the resulting removal. |
+| Nested clicks and commands | A parent action could count a child's movement twice or inherit the wrong player. | Each operation records outstanding parent changes first and updates the enclosing baseline afterward. Queued commands carry their submitter through execution, including console submissions. |
+| Created or replaced inventories | Commands could miss deposits or report old destruction contents. | Tests cover populated `setblock`, transitions to and from pending loot, cloning into air and occupied storage, summoned minecarts, changing then destroying a barrel, and killing a chested donkey. |
+| Menu lifetime | Closing a stale menu could restore an unloaded inventory to the audit. | Close events use the owners saved at open. Tests cover breaking a viewed block, settling a final ender inventory edit on disconnect, and opening horse and nautilus menus without cargo slots. Equipment changes remain outside cargo tracking. |
+| Powered shelf chains and creative vehicle damage | Neighboring shelves and vehicles discarded directly could lose the actor. | Native powered swaps record the physical shelf and player. Creative attacks on chest boats and minecarts produce attributed destruction records. |
+| Hopper retries | Rejected slots caused repeated scans and an untouched double-chest half could generate loot. | One baseline per pull attempt covers rejected extractions. Tests check physical destination selection, pending loot, rollback, retry edits, partial loose pickups and bounded slot reads. |
+| Item names | A title or mutable text could distort the evidence for a variant. | Tests distinguish written book titles from explicit custom names and check that editing a sibling, translation argument or hover text leaves historical keys intact. |
 | CSV identity | Coordinates alone cannot follow moving storage or distinguish private ender inventories. | Three appended columns identify the entity, related entity, and private owner. Valid old 21-column logs migrate to 24 columns with an exact original backup. |
 
 Existing behavior remains covered: double-chest physical halves, item components,
@@ -89,20 +95,19 @@ their resulting totals so the fallback does not duplicate them. Block removal
 and vehicle/living-entity destruction preserve the contents before vanilla
 clears or drops them. Loot generation is observed only after the native fill.
 
-Local validation passed: 29 Minecraft GameTests, the standalone CSV suite,
-21 release-helper tests, installable JAR inspection, and `git diff --check`.
-
-Validation commands:
+Run the build and package checks for each target in `targets.json`, then run the
+helper tests. The example selects Minecraft 26.2.
 
 ```sh
-./gradlew --offline --no-daemon build runGametest
-python3 scripts/verify_mod_jar.py
+target=26.2
+./gradlew --no-daemon --max-workers=1 -Pminecraft_target="$target" build runGametest
+CHESTLOGGER_TARGET="$target" python3 scripts/verify_mod_jar.py "build/$target/libs"
 python3 -m unittest discover -s scripts -p 'test_*.py'
 git diff --check
 ```
 
 `build` runs the standalone CSV checks, including legacy migration, exact backups,
-malformed legacy rejection, quoting, components/deltas, concurrent complete
+malformed header and incomplete hopper pair rejection, quoting, item deltas, concurrent complete
 records, and append/restart behavior. `runGametest` exercises the mixins in a
 Minecraft server using simulated players. The installable JAR excludes test
 classes. The release helper tests and JAR inspection verify packaging logic;

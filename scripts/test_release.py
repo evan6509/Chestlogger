@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+from struct import pack
 import subprocess
 import tempfile
 import unittest
@@ -64,6 +65,54 @@ class VersionTests(unittest.TestCase):
                 parse_version(value)
 
 
+PROJECT = Path(__file__).resolve().parents[1]
+COMMAND = "com/chestlogger/mixin/StorageCommandMixin"
+OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"
+INSTANCE = f"(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;{OPERATION})V"
+STATIC = ("(Lnet/minecraft/commands/CommandSourceStack;Lnet/minecraft/commands/ParseBox$Result;"
+          f"Ljava/lang/String;{OPERATION})V")
+
+
+def class_file(name, methods=(), references=()):
+    """Small Java 25 class files with no-op void methods. No compiler or game required."""
+    pool = []
+
+    def utf8(value):
+        raw = value.encode()
+        pool.append(pack(">BH", 1, len(raw)) + raw)
+        return len(pool)
+
+    def class_ref(value):
+        index = utf8(value)
+        pool.append(pack(">BH", 7, index))
+        return len(pool)
+
+    this_class = class_ref(name)
+    parent = class_ref("java/lang/Object")
+    for ref in references:
+        class_ref(ref)
+    # Both descriptors occur in the pool, independent of the declared handler.
+    utf8(INSTANCE)
+    utf8(STATIC)
+    body = pack(">6H", 0x21, this_class, parent, 0, 0, len(methods))
+    for method, descriptor, flags in methods:
+        body += pack(">4H", flags, utf8(method), utf8(descriptor), 1)
+        code = pack(">HHIBHH", 0, 5, 1, 0xb1, 0, 0)  # return
+        body += pack(">HI", utf8("Code"), len(code)) + code
+    header = pack(">IHHH", 0xcafebabe, 0, 69, len(pool) + 1)
+    return header + b"".join(pool) + body + pack(">H", 0)
+
+
+@contextlib.contextmanager
+def edit_jar(path):
+    with ZipFile(path) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    yield files
+    with ZipFile(path, "w") as archive:
+        for name, contents in files.items():
+            archive.writestr(name, contents)
+
+
 class JarTests(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(os.environ, CHESTLOGGER_TARGET="26.2")
@@ -72,13 +121,31 @@ class JarTests(unittest.TestCase):
 
     def fixture(self, folder, embedded=None, include_tests=False, target="26.2", version="1.0.1"):
         jar = Path(folder) / f"chestlogger-csv-{version}+mc{target}.jar"
-        metadata = dict(id="chestlogger_csv", version=embedded or f"{version}+mc{target}",
+        resources = PROJECT / "src/main/resources"
+        metadata = json.loads((resources / "fabric.mod.json").read_text())
+        metadata.update(version=embedded or f"{version}+mc{target}",
                         depends={"minecraft": target, "fabricloader": ">=" + TARGETS[target]["loader"],
                                  "fabric-api": ">=" + TARGETS[target]["api_min"], "java": ">=25"})
+        sources = PROJECT / "src/main/java"
+        classes = {p.relative_to(sources).with_suffix("").as_posix() for p in sources.rglob("*.java")}
+        scope = "com/chestlogger/StorageAudit$Scope"
+        classes.update([COMMAND, scope])
+        handler = ("chestlogger$command", INSTANCE, 0x02)
+        if target in ("26.4", "26.4.1"):
+            handler = ("chestlogger$command", STATIC, 0x0a)
         with ZipFile(jar, "w") as archive:
             archive.writestr("fabric.mod.json", json.dumps(metadata))
-            archive.writestr("chestlogger-csv.mixins.json", json.dumps(dict(package="com.chestlogger.mixin", mixins=["Example"])))
-            for name in ["com/chestlogger/ChestLoggerCsv.class", "com/chestlogger/mixin/Example.class", "LICENSE", "NOTICE"]:
+            for config in metadata["mixins"]:
+                archive.writestr(config, (resources / config).read_bytes())
+            for name in sorted(classes):
+                methods = []
+                if name == COMMAND:
+                    methods.append(handler)
+                elif name == "com/chestlogger/ChestLoggerCsv":
+                    methods.append(("onInitialize", "()V", 0x01))
+                refs = [scope] if name == "com/chestlogger/StorageAudit" else []
+                archive.writestr(name + ".class", class_file(name, methods, refs))
+            for name in ["LICENSE", "NOTICE"]:
                 archive.writestr(name, b"test fixture")
             if include_tests:
                 archive.writestr("com/chestlogger/csv/CsvTests.class", b"test fixture")
@@ -104,14 +171,85 @@ class JarTests(unittest.TestCase):
                                   ("fabricloader", ">=0.1"), ("java", ">=21")]:
             with self.subTest(dependency=dependency), tempfile.TemporaryDirectory() as folder:
                 jar = self.fixture(folder)
-                with ZipFile(jar) as archive:
-                    files = {name: archive.read(name) for name in archive.namelist()}
-                metadata = json.loads(files["fabric.mod.json"])
-                metadata["depends"][dependency] = value
-                files["fabric.mod.json"] = json.dumps(metadata).encode()
-                with ZipFile(jar, "w") as archive:
-                    for name, contents in files.items():
-                        archive.writestr(name, contents)
+                with edit_jar(jar) as files:
+                    metadata = json.loads(files["fabric.mod.json"])
+                    metadata["depends"][dependency] = value
+                    files["fabric.mod.json"] = json.dumps(metadata)
+                with self.assertRaises(ValueError):
+                    verify(folder, "1.0.1")
+
+    def test_required_fabric_declarations(self):
+        for field in ("schemaVersion", "environment", "entrypoints", "mixins"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as folder:
+                with edit_jar(self.fixture(folder)) as files:
+                    metadata = json.loads(files["fabric.mod.json"])
+                    del metadata[field]
+                    files["fabric.mod.json"] = json.dumps(metadata)
+                with self.assertRaisesRegex(ValueError, field):
+                    verify(folder, "1.0.1")
+
+    def test_wrong_environment_or_schema(self):
+        for field, value in (("environment", "client"), ("schemaVersion", 2),
+                             ("schemaVersion", True), ("schemaVersion", 1.0)):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as folder:
+                with edit_jar(self.fixture(folder)) as files:
+                    metadata = json.loads(files["fabric.mod.json"])
+                    metadata[field] = value
+                    files["fabric.mod.json"] = json.dumps(metadata)
+                with self.assertRaisesRegex(ValueError, field):
+                    verify(folder, "1.0.1")
+
+    def test_helper_requires_non_preview_java_25_bytecode(self):
+        helper = "com/chestlogger/csv/CsvCell.class"
+        for major, minor in ((70, 0), (69, 65535), (69, 1), (68, 0)):
+            with self.subTest(major=major, minor=minor), tempfile.TemporaryDirectory() as folder:
+                with edit_jar(self.fixture(folder)) as files:
+                    data = files[helper]
+                    files[helper] = data[:4] + pack(">HH", minor, major) + data[8:]
+                with self.assertRaisesRegex(ValueError, "Java 25 class version"):
+                    verify(folder, "1.0.1")
+
+    def test_missing_classes_including_nested_helpers(self):
+        for name in ("ChestLoggerCsv", "StorageAudit", "StorageAudit$Scope", "csv/CsvCell",
+                     "mixin/ContainerMenuMixin", "mixin/StorageCommandMixin"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                with edit_jar(self.fixture(folder)) as files:
+                    del files[f"com/chestlogger/{name}.class"]
+                with self.assertRaisesRegex(ValueError, "Missing release files"):
+                    verify(folder, "1.0.1")
+
+    def test_removed_mixin_and_edited_config_do_not_agree_with_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with edit_jar(self.fixture(folder)) as files:
+                config = "chestlogger-csv.mixins.json"
+                mixins = json.loads(files[config])
+                mixins["mixins"].remove("ContainerMenuMixin")
+                files[config] = json.dumps(mixins)
+                del files["com/chestlogger/mixin/ContainerMenuMixin.class"]
+            with self.assertRaisesRegex(ValueError, "mixin configuration"):
+                verify(folder, "1.0.1")
+
+    def test_handler_must_be_declared_with_correct_descriptor_and_static_flag(self):
+        for target in TARGETS:
+            modern = target in ("26.4", "26.4.1")
+            correct = STATIC if modern else INSTANCE
+            wrong = INSTANCE if modern else STATIC
+            flags = 0x0a if modern else 0x02
+            for method in (("unrelated", correct, flags), ("chestlogger$command", wrong, flags),
+                           ("chestlogger$command", correct, flags ^ 0x08),
+                           ("chestlogger$command", wrong, flags ^ 0x08)):
+                with self.subTest(target=target, method=method), tempfile.TemporaryDirectory() as folder:
+                    with edit_jar(self.fixture(folder, target=target)) as files:
+                        files[COMMAND + ".class"] = class_file(COMMAND, [method])
+                    with self.assertRaisesRegex(ValueError, "StorageCommandMixin handler"):
+                        verify(folder, "1.0.1", target)
+
+    def test_malformed_replaced_or_uninitialized_class(self):
+        name = "com/chestlogger/ChestLoggerCsv"
+        for data in (class_file(name)[:-1], class_file("wrong/Class"), class_file(name)):
+            with tempfile.TemporaryDirectory() as folder:
+                with edit_jar(self.fixture(folder)) as files:
+                    files[name + ".class"] = data
                 with self.assertRaises(ValueError):
                     verify(folder, "1.0.1")
 
@@ -126,7 +264,8 @@ class JarTests(unittest.TestCase):
 
 
 class PublicationTests(unittest.TestCase):
-    def run_publication(self, folder, existing=None, corrupt=None, api_failure=False, releases=(), version="1.0.0"):
+    def run_publication(self, folder, existing=None, corrupt=None, api_failure=False, releases=(),
+                        version="1.0.0", extra_download=False):
         directory = Path(folder)
         jars = {target: JarTests().fixture(folder, target=target, version=version) for target in TARGETS}
         calls = []
@@ -143,6 +282,8 @@ class PublicationTests(unittest.TestCase):
                 downloaded = Path(args[args.index("--dir") + 1])
                 for asset in [*jars.values(), directory / "CHANGELOG.md", directory / "SHA256SUMS"]:
                     (downloaded / asset.name).write_bytes(asset.read_bytes())
+                if extra_download:
+                    (downloaded / "unrelated.jar").write_bytes(b"external addition")
                 if corrupt:
                     (downloaded / jars[corrupt].name).write_bytes(b"corrupted download")
             if args[:2] == ("release", "view"):
@@ -208,10 +349,30 @@ class PublicationTests(unittest.TestCase):
 
     def test_retry_resumes_only_a_matching_draft(self):
         with tempfile.TemporaryDirectory() as folder:
-            calls = self.run_publication(folder, existing=release("v1.0.0", COMMIT, draft=True))
+            draft = release("v1.0.0", COMMIT, draft=True)
+            draft["assets"] = [dict(name="SHA256SUMS", state="uploaded")]
+            calls = self.run_publication(folder, existing=draft)
             self.assertFalse(any(call[:2] == ("release", "create") for call in calls))
             self.assertTrue(any(call[:2] == ("release", "upload") for call in calls))
             self.assertTrue(any("--draft=false" in call for call in calls))
+
+    def test_unexpected_draft_assets_stop_before_any_mutation(self):
+        for state in ("uploaded", "starter"):
+            existing = release("v1.0.0", COMMIT, draft=True)
+            existing["assets"] = [dict(name="CHANGELOG.md", state="uploaded"),
+                                  dict(name="unrelated.jar", state=state)]
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, "Unexpected draft assets.*unrelated.jar"):
+                    self.run_publication(folder, existing=existing)
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.calls[0][0], "api")
+                self.assertIn("releases?", self.calls[0][1])
+
+    def test_newly_added_download_is_not_published(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "downloaded.*unrelated.jar"):
+                self.run_publication(folder, extra_download=True)
+            self.assertFalse(any("--draft=false" in call or "delete" in call for call in self.calls))
 
     def test_older_draft_retry_does_not_replace_newer_latest_release(self):
         existing = release("v1.0.0", COMMIT, draft=True)

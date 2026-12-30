@@ -128,15 +128,10 @@ public final class ContainerGameTests {
         helper.useBlock(pos, outer);
         helper.useBlock(pos.east(), inner);
         int start = allRecords(helper).size();
-        var before = InventorySnapshot.capture(outer.containerMenu, outer);
-        try (var ignored = StorageAudit.suspend()) {
-            try {
-                first.getItem(0).shrink(2);
-                inner.containerMenu.clicked(0, 0, ContainerInput.QUICK_MOVE, inner);
-                first.getItem(0).shrink(1);
-            } finally {
-                ChestLoggerCsv.changed(outer, before);
-            }
+        try (var scope = StorageAudit.menu(outer.containerMenu, outer)) {
+            first.getItem(0).shrink(2);
+            inner.containerMenu.clicked(0, 0, ContainerInput.QUICK_MOVE, inner);
+            first.getItem(0).shrink(1);
         }
         StorageAudit.observe(Storage.block(first));
         StorageAudit.observe(Storage.block(second));
@@ -146,6 +141,72 @@ public final class ContainerGameTests {
                 "Each menu action has its own actor and is acknowledged exactly once");
         outer.doCloseContainer();
         inner.doCloseContainer();
+        helper.succeed();
+    }
+
+    @GameTest
+    public void reentrantMenuOnSameBarrelSettlesBothPlayersOnce(GameTestHelper helper) throws IOException {
+        var first = helper.makeMockServerPlayerInLevel();
+        var second = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 8));
+        helper.useBlock(pos, first);
+        helper.useBlock(pos, second);
+        int start = allRecords(helper).size();
+        try (var command = StorageAudit.scope(first, "COMMAND", Storage.block(barrel));
+             var outer = StorageAudit.menu(first.containerMenu, first)) {
+            barrel.getItem(0).shrink(2);
+            second.containerMenu.clicked(0, 1, ContainerInput.PICKUP, second);
+            barrel.getItem(0).shrink(1);
+        }
+        StorageAudit.observe(Storage.block(barrel));
+        var all = allRecords(helper);
+        var rows = at(all.subList(start, all.size()), barrel.getBlockPos());
+        helper.assertTrue(rows.size() == 3 && count(rows, "REMOVE", "minecraft:diamond") == 6
+                && count(records(helper, first), "REMOVE", "minecraft:diamond") == 3
+                && count(records(helper, second), "REMOVE", "minecraft:diamond") == 3,
+                "A nested menu withdrawal is excluded from both outer transactions: " + rows);
+        first.doCloseContainer();
+        second.doCloseContainer();
+        helper.succeed();
+    }
+
+    @GameTest
+    public void staleMenuNeverReRegistersOwners(GameTestHelper helper) throws IOException {
+        var viewer = helper.makeMockServerPlayerInLevel();
+        var breaker = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(1, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        helper.useBlock(pos, viewer);
+        helper.assertTrue(breaker.gameMode.destroyBlock(helper.absolutePos(pos)), "Other player broke barrel");
+        viewer.doCloseContainer();
+        helper.assertTrue(StorageAudit.find(barrel) == null, "Closing a stale menu cannot register dead storage");
+        helper.assertTrue(at(records(helper, viewer), barrel.getBlockPos()).stream()
+                .filter(row -> row.get("action").equals("CLOSE")).count() == 1, "One close record for the removed barrel");
+
+        helper.setBlock(pos, Blocks.CHEST);
+        helper.useBlock(pos, viewer);
+        var ender = viewer.getEnderChestInventory();
+        helper.assertTrue(StorageAudit.find(ender) != null && viewer.hasContainerOpen(), "Simulate disconnect with a tracked inventory");
+        ender.setItem(0, new ItemStack(Items.DIAMOND, 8));
+        StorageAudit.acknowledge(Storage.ender(viewer));
+        int start = allRecords(helper).size();
+        ender.getItem(0).shrink(3);
+        var oldMenu = viewer.containerMenu;
+        viewer.remove(net.minecraft.world.entity.Entity.RemovalReason.UNLOADED_WITH_PLAYER);
+        helper.assertTrue(Containers.inMenu(oldMenu, viewer).isEmpty(),
+                "A late callback on the removed viewer cannot register storage");
+        try (var command = StorageAudit.scope(null, "COMMAND")) { StorageAudit.prepareCommand(command); }
+        var all = allRecords(helper);
+        var privateRows = all.subList(start, all.size()).stream()
+                .filter(row -> row.get("storage_owner_uuid").equals(viewer.getStringUUID())).toList();
+        helper.assertTrue(privateRows.size() == 1 && count(privateRows, "STORAGE_REMOVE", "minecraft:diamond") == 3,
+                "Disconnect settles the final silent ender inventory edit: " + privateRows);
+        helper.assertTrue(StorageAudit.find(ender) == null && StorageAudit.find(barrel) == null,
+                "Neither unloaded player nor destroyed barrel returned to the scan");
         helper.succeed();
     }
 

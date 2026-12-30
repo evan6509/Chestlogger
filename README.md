@@ -100,8 +100,8 @@ farms can grow the CSV quickly.
 
 See [the storage coverage audit](docs/storage-coverage.md) for the implementation,
 verification, and remaining boundaries.
-See [command audit performance](docs/command-audit-performance.md) for the measured
-inventory/command envelope and the reproducible benchmark.
+See [command audit performance](docs/command-audit-performance.md) for historical
+measurements and instructions for testing a specific build.
 
 ## CSV columns
 
@@ -167,7 +167,14 @@ The CSV now appends three identity columns. A valid previous 21-column log is
 upgraded automatically at startup, preserving its existing fields and leaving an
 exact backup named `chestlog.csv.schema21-<UUID>.bak`. Old rows receive blank
 identity fields; subsequent rows use the new 24-column header. Other schemas or
-malformed files are left untouched.
+malformed files are left untouched. Startup requires LF or CRLF line endings and
+checks that each `HOPPER_REMOVE` is immediately followed by a matching
+`HOPPER_ADD` with the same nonblank event and item IDs and the same positive
+quantity. An interrupted transfer
+can therefore disable logging even if its first row is complete. Preserve the
+file and check the reported record against a backup before restarting. A flush
+does not guarantee disk durability, and a completely missing pair cannot be
+detected from the remaining rows.
 
 Copy the CSV before editing it in Excel. Keep the active log's header and rows
 intact; saving spreadsheet changes over it while the server is running can

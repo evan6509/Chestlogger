@@ -20,8 +20,8 @@ public abstract class StorageBoatPlacementMixin {
     private boolean chestlogger$placed(Level level, Entity entity, Operation<Boolean> original,
                                        @Local(argsOnly = true) Player actor) {
         boolean added = original.call(level, entity);
-        var storage = Storage.entity(entity);
-        if (added && storage != null && actor instanceof ServerPlayer player) {
+        var storage = added && ChestLoggerCsv.isLogging() ? Storage.entity(entity) : null;
+        if (storage != null && actor instanceof ServerPlayer player) {
             ChestLoggerCsv.placedEntity(player, storage);
         }
         return added;
