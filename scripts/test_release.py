@@ -149,7 +149,9 @@ class PublicationTests(unittest.TestCase):
                 downloaded = Path(args[args.index("--dir") + 1])
                 for asset in [jar, other_jar, directory / "CHANGELOG.md", directory / "SHA256SUMS"]:
                     (downloaded / asset.name).write_bytes(asset.read_bytes())
-                if corrupt:
+                if corrupt == "extra":
+                    (downloaded / "stale.jar").write_bytes(b"old")
+                elif corrupt:
                     (downloaded / (other_jar.name if corrupt == "26.3" else jar.name)).write_bytes(b"corrupted download")
             if args[:2] == ("release", "view"):
                 return json.dumps(dict(url="https://example.invalid/release"))
@@ -184,6 +186,18 @@ class PublicationTests(unittest.TestCase):
             self.assertIn("Test change in #1", (Path(folder) / "CHANGELOG.md").read_text())
             self.assertIn("Direct commit change", (Path(folder) / "CHANGELOG.md").read_text())
             self.assertIn("SHA256SUMS", " ".join(creation))
+
+    def test_stale_assets_block_draft_and_published_retries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for draft in (True, False):
+                existing = release("v1.0.0", COMMIT, draft=draft)
+                existing["assets"] = [dict(name="stale.jar", state="uploaded")]
+                with self.assertRaisesRegex(ValueError, "stale.jar"):
+                    self.run_publication(folder, existing=existing)
+                self.assertFalse(any(call[0] == "release" for call in self.calls))
+            with self.assertRaisesRegex(ValueError, "stale.jar"):
+                self.run_publication(folder, corrupt="extra")
+            self.assertFalse(any("--draft=false" in call for call in self.calls))
 
     def test_corrupt_download_is_not_published(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -57,10 +57,10 @@ public final class ChestLoggerCsv implements ModInitializer {
     }
 
     public static void closed(ServerPlayer player, AbstractContainerMenu menu) {
-        event(player, Containers.inMenu(menu, player), "CLOSE", null);
+        event(player, Containers.inMenu(menu, player, false), "CLOSE", null);
     }
 
-    public static boolean isLogging() { return log != null; }
+    public static boolean isLogging() { return StorageAudit.onServerThread() && log != null; }
 
     public static void hopperTransferred(Storage source,
                                          Map<Storage, Integer> additions, ItemStack item) {
@@ -81,6 +81,7 @@ public final class ChestLoggerCsv implements ModInitializer {
 
     public static void changed(ServerPlayer player,
             Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
+        StorageAudit.endMenu(before);
         if (log == null || before.isEmpty()) return;
         ZonedDateTime time = null;
         String eventId = null;
@@ -105,7 +106,7 @@ public final class ChestLoggerCsv implements ModInitializer {
     }
 
     public static void placed(BlockPlaceContext context) {
-        if (log == null || !(context.getPlayer() instanceof ServerPlayer player)) return;
+        if (!isLogging() || !(context.getPlayer() instanceof ServerPlayer player)) return;
         BlockPos pos = context.getClickedPos();
         var level = context.getLevel();
         var placed = StorageAudit.track(Storage.block(level.getBlockEntity(pos)));

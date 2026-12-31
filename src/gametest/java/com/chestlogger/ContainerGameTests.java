@@ -116,6 +116,73 @@ public final class ContainerGameTests {
     }
 
     @GameTest
+    public void nestedActionsOnSameBarrelAreCountedOnce(GameTestHelper helper) throws IOException {
+        var outer = helper.makeMockServerPlayerInLevel();
+        var inner = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(2, 2, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        helper.setBlock(pos.below(), Blocks.HOPPER);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        var hopper = helper.getBlockEntity(pos.below(), HopperBlockEntity.class);
+        barrel.setItem(0, new ItemStack(Items.DIAMOND, 10));
+        helper.useBlock(pos, outer);
+        helper.useBlock(pos, inner);
+        int start = allRecords(helper).size();
+        try (var command = StorageAudit.scope(null, "COMMAND", Storage.block(barrel), Storage.block(hopper))) {
+            var before = InventorySnapshot.capture(outer.containerMenu, outer);
+            try (var ignored = StorageAudit.suspend()) {
+                try {
+                    barrel.getItem(0).shrink(2);
+                    inner.containerMenu.clicked(0, 1, ContainerInput.PICKUP, inner);
+                    barrel.getItem(0).shrink(1);
+                } finally { ChestLoggerCsv.changed(outer, before); }
+            }
+            helper.assertTrue(HopperBlockEntity.suckInItems(helper.getLevel(), hopper), "Nested pull succeeded");
+        }
+        var rows = allRecords(helper).stream().skip(start).toList();
+        helper.assertTrue(rows.size() == 5 && count(records(helper, outer), "REMOVE", "minecraft:diamond") == 3
+                && count(records(helper, inner), "REMOVE", "minecraft:diamond") == 4
+                && count(rows, "HOPPER_REMOVE", "minecraft:diamond") == 1
+                && count(rows, "HOPPER_ADD", "minecraft:diamond") == 1, "No duplicated command deltas " + rows);
+        outer.doCloseContainer();
+        inner.doCloseContainer();
+        helper.succeed();
+    }
+
+    @GameTest
+    public void pendingHalfIsUntouchedByHopperAccounting(GameTestHelper helper) throws IOException {
+        var pos = new BlockPos(2, 1, 2);
+        var state = Blocks.CHEST.defaultBlockState().setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.NORTH);
+        helper.setBlock(pos, state.setValue(ChestBlock.TYPE, ChestType.LEFT));
+        helper.setBlock(pos.east(), state.setValue(ChestBlock.TYPE, ChestType.RIGHT));
+        helper.setBlock(pos.west(), Blocks.HOPPER.defaultBlockState().setValue(HopperBlock.FACING, Direction.EAST));
+        var hopper = helper.getBlockEntity(pos.west(), HopperBlockEntity.class);
+        var pending = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        var first = helper.getBlockEntity(pos.east(), RandomizableContainerBlockEntity.class);
+        first.setItem(0, new ItemStack(Items.DIAMOND, 3));
+        var loot = net.minecraft.world.level.storage.loot.BuiltInLootTables.SIMPLE_DUNGEON;
+        pending.setLootTable(loot);
+        pending.setLootTableSeed(12345);
+        var combined = new net.minecraft.world.CompoundContainer(first, pending);
+        int start = allRecords(helper).size();
+        var rejected = HopperTransfer.capture(hopper, 0, combined, new ItemStack(Items.DIRT));
+        rejected.complete(new ItemStack(Items.DIRT));
+        helper.assertTrue(loot.equals(pending.getLootTable()) && pending.getLootTableSeed() == 12345
+                && allRecords(helper).size() == start, "Rejected offer leaves both loot and log unchanged");
+        hopper.setItem(0, new ItemStack(Items.DIAMOND));
+        helper.succeedWhen(() -> {
+            helper.assertTrue(hopper.isEmpty() && first.getItem(0).getCount() == 4, "First half accepted merge");
+            helper.assertTrue(loot.equals(pending.getLootTable()) && pending.getLootTableSeed() == 12345,
+                    "Neither rejected nor accepted accounting generated loot");
+            try {
+                var rows = hopperRecords(helper, start, hopper.getBlockPos(), first.getBlockPos(), pending.getBlockPos());
+                helper.assertTrue(rows.size() == 2, "One transfer");
+                assertHopperPairs(helper, rows);
+            } catch (IOException error) { throw new UncheckedIOException(error); }
+        });
+    }
+
+    @GameTest
     public void nestedMenuClickKeepsSeparateSnapshots(GameTestHelper helper) throws IOException {
         var outer = helper.makeMockServerPlayerInLevel();
         var inner = helper.makeMockServerPlayerInLevel();

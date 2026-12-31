@@ -17,6 +17,11 @@ def server_assets(directory):
         descriptor = archive.read("plugin.yml").decode().splitlines()
         if archive.testzip() or "name: ChestLoggerCSV" not in descriptor:
             raise ValueError(f"Invalid server plugin {path}")
+        version = os.environ["CHESTLOGGER_VERSION"]
+        revision = os.environ["GITHUB_SHA"]
+        versions = [line for line in descriptor if line.startswith("version:")]
+        if versions != [f"version: '{version}+{revision}'"]:
+            raise ValueError(f"Wrong plugin version or revision in {path}: {versions}")
         main, = [line.split(":", 1)[1].strip() for line in descriptor if line.startswith("main:")]
         if main.replace(".", "/") + ".class" not in archive.namelist():
             raise ValueError(f"Missing plugin entrypoint in {path}")

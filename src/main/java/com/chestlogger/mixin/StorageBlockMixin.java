@@ -14,6 +14,7 @@ public abstract class StorageBlockMixin {
     @WrapMethod(method = "setBlockState")
     private BlockState chestlogger$removed(BlockPos pos, BlockState state, int flags, Operation<BlockState> original) {
         var chunk = (LevelChunk) (Object) this;
+        if (!StorageAudit.onServerThread()) return original.call(pos, state, flags);
         var oldState = chunk.getBlockState(pos);
         if (!oldState.hasBlockEntity() || oldState.shouldChangedStateKeepBlockEntity(state)) return original.call(pos, state, flags);
         var entity = chunk.getBlockEntity(pos);

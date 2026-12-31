@@ -149,6 +149,7 @@ public final class InventorySnapshot {
             if (!ChestLoggerCsv.isLogging()) return Map.of();
             if (contents != null) result.put(container, contents);
         }
+        StorageAudit.beginMenu(player, result);
         return result;
     }
 }

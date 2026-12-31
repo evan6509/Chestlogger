@@ -3,7 +3,12 @@ plugins {
 }
 
 group = 'com.chestlogger'
-version = '1.0.0'
+def release = providers.environmentVariable('CHESTLOGGER_VERSION').getOrElse('1.0.0')
+def revision = providers.environmentVariable('GITHUB_SHA').getOrElse('')
+if (!(release ==~ /[0-9]+[.][0-9]+[.][0-9]+/) || (revision && !(revision ==~ /[0-9a-f]{40}/))) {
+    throw new GradleException('Invalid plugin version or revision')
+}
+version = revision ? "${release}+${revision}" : release
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
@@ -88,6 +93,7 @@ platforms.each { name, coordinate ->
         testClassesDirs = outputsToTest
         classpath = files(outputsToTest, tasks.jar, configurations.testRuntimeClasspath, api)
         systemProperty 'platform', name
+        systemProperty 'pluginVersion', project.version.toString()
     }
     if (name == 'Paper262') tasks.check { dependsOn suite }
 }

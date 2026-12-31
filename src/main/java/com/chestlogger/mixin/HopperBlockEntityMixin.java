@@ -47,6 +47,7 @@ public abstract class HopperBlockEntityMixin {
     }
     @WrapMethod(method = "addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/entity/item/ItemEntity;)Z")
     private static boolean chestlogger$looseItem(Container destination, ItemEntity entity, Operation<Boolean> original) {
+        if (!ChestLoggerCsv.isLogging() || entity.level().isClientSide()) return original.call(destination, entity);
         var source = Storage.item(entity);
         var target = Containers.resolve(destination);
         ItemStack item = entity.getItem().copy();

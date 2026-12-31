@@ -284,6 +284,75 @@ public final class StorageCoverageGameTests {
     }
 
     @GameTest
+    public void lethalVehicleHitsKeepTheirActor(GameTestHelper helper) throws IOException {
+        var level = helper.getLevel();
+        var player = helper.makeMockServerPlayerInLevel();
+        for (var mode : List.of(net.minecraft.world.level.GameType.SURVIVAL, net.minecraft.world.level.GameType.CREATIVE)) {
+            player.gameMode.changeGameModeForPlayer(mode);
+            for (Entity vehicle : List.of(EntityTypes.CHEST_MINECART.create(level, EntitySpawnReason.COMMAND),
+                    EntityTypes.OAK_CHEST_BOAT.create(level, EntitySpawnReason.COMMAND))) {
+                vehicle.setPos(Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2))));
+                level.addFreshEntity(vehicle);
+                ((Container) vehicle).setItem(0, new ItemStack(Items.DIAMOND, 5));
+                StorageAudit.acknowledge(Storage.entity(vehicle));
+                int start = allRecords(helper).size();
+                var damage = level.damageSources().playerAttack(player);
+                if (mode == net.minecraft.world.level.GameType.SURVIVAL) {
+                    vehicle.hurtServer(level, damage, 1);
+                    helper.assertTrue(!vehicle.isRemoved() && allRecords(helper).size() == start, "Minor hit does not destroy");
+                }
+                vehicle.hurtServer(level, damage, 10);
+                var rows = allRecords(helper).stream().skip(start)
+                        .filter(r -> r.get("entity_uuid").equals(vehicle.getStringUUID())).toList();
+                helper.assertTrue(vehicle.isRemoved() && rows.size() == 2
+                        && rows.getFirst().get("action").equals("DESTROY")
+                        && count(rows, "DESTROY_CONTENTS", "minecraft:diamond") == 5
+                        && rows.stream().allMatch(r -> player.getStringUUID().equals(r.get("player_uuid"))),
+                        "One destruction and contents group per attacker and vehicle " + mode + rows);
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void invalidMenusDoNotReviveStorage(GameTestHelper helper) throws Exception {
+        var player = helper.makeMockServerPlayerInLevel();
+        var pos = new BlockPos(2, 1, 2);
+        helper.setBlock(pos, Blocks.BARREL);
+        var barrel = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        helper.useBlock(pos, player);
+        helper.assertTrue(player.containerMenu != player.inventoryMenu, "Barrel menu open before removal");
+        helper.setBlock(pos, Blocks.AIR);
+        player.tick();
+        helper.assertTrue(player.containerMenu == player.inventoryMenu, "Invalid barrel closed");
+        var cart = EntityTypes.CHEST_MINECART.create(helper.getLevel(), EntitySpawnReason.COMMAND);
+        cart.setPos(Vec3.atCenterOf(helper.absolutePos(pos)));
+        helper.getLevel().addFreshEntity(cart);
+        player.openMenu(cart);
+        helper.assertTrue(player.containerMenu != player.inventoryMenu, "Cart menu open before removal");
+        cart.discard();
+        player.tick();
+        helper.assertTrue(player.containerMenu == player.inventoryMenu, "Invalid cart closed");
+        StorageAudit.observe(barrel);
+        StorageAudit.observe(cart);
+        try (var command = StorageAudit.scope(player, "COMMAND")) { StorageAudit.prepareCommand(command); }
+        helper.runAfterDelay(2, () -> {
+            for (var name : List.of("stores", "inventories", "last")) {
+                try {
+                    var field = StorageAudit.class.getDeclaredField(name);
+                    field.setAccessible(true);
+                    var index = (Map<?, ?>) field.get(null);
+                    helper.assertTrue(index.keySet().stream().noneMatch(key -> {
+                        Object owner = key instanceof Storage storage ? storage.owner : key;
+                        return owner == barrel || owner == cart;
+                    }), "No stale owner in " + name);
+                } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+            }
+            helper.succeed();
+        });
+    }
+
+    @GameTest
     public void hopperMinecartAndVehicleWithdrawalsHaveStableIdentity(GameTestHelper helper) throws IOException {
         BlockPos chestPos = new BlockPos(2, 2, 2);
         helper.setBlock(chestPos, Blocks.CHEST);
@@ -354,10 +423,16 @@ public final class StorageCoverageGameTests {
         player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.SURVIVAL);
         Vec3 absolute = Vec3.atCenterOf(helper.absolutePos(pos));
         int start = allRecords(helper).size();
+        chest.getItem(0).grow(1);
+        StorageAudit.acknowledge(Storage.block(chest));
+        chest.getItem(0).shrink(1);
         helper.getLevel().explode(player, absolute.x, absolute.y, absolute.z, 4, Level.ExplosionInteraction.BLOCK);
         var rows = at(allRecords(helper).subList(start, allRecords(helper).size()), helper.absolutePos(pos));
         helper.assertTrue(count(rows, "EXPLOSION_CONTENTS", "minecraft:diamond") == 8, "Exploded contents recorded");
-        helper.assertTrue(rows.stream().allMatch(r -> r.get("player_uuid").equals(player.getStringUUID())), "Known explosion source identified");
+        helper.assertTrue(count(rows, "STORAGE_REMOVE", "minecraft:diamond") == 1
+                && rows.getFirst().get("player_uuid").isEmpty(), "Silent loss before blast stays automatic");
+        helper.assertTrue(rows.stream().skip(1).allMatch(r -> r.get("player_uuid").equals(player.getStringUUID())),
+                "Known explosion source identified");
         ItemEntity item = new ItemEntity(helper.getLevel(), absolute.x, absolute.y, absolute.z, new ItemStack(Items.GOLD_INGOT, 3));
         helper.getLevel().addFreshEntity(item);
         item.setNoPickUpDelay();

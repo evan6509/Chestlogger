@@ -79,7 +79,19 @@ final class AuditListener implements Listener, AutoCloseable {
     public void click(InventoryClickEvent event) {
         if (!(event.getWhoClicked() instanceof Player player) || !platform.owns(player)) return;
         var targets = menus.get(player.getUniqueId());
-        if (targets != null) changes.observe(targets, Action.click(event, player));
+        if (targets == null) return;
+        var action = Action.click(event, player);
+        if (action == null) return;
+        int slot = event.getRawSlot();
+        if (event.getInventory() instanceof DoubleChestInventory chest && slot >= 0 && slot < chest.getSize()
+                && event.getAction() != InventoryAction.COLLECT_TO_CURSOR) {
+            var side = slot < chest.getLeftSide().getSize() ? chest.getLeftSide() : chest.getRightSide();
+            var selected = Storage.resolve(platform, side);
+            for (var target : targets) {
+                boolean direct = selected.stream().anyMatch(s -> s.site().equals(target.site()));
+                changes.observe(List.of(target), direct ? action : new Action(null, null, null, null));
+            }
+        } else changes.observe(targets, action);
     }
 
     @EventHandler(priority = MONITOR, ignoreCancelled = true)
@@ -88,7 +100,7 @@ final class AuditListener implements Listener, AutoCloseable {
         if (actor == null) return;
         var targets = menus.get(actor.id());
         if (targets != null && event.getRawSlots().stream().anyMatch(slot -> slot >= 0 && slot < event.getInventory().getSize())) {
-            changes.observe(targets, Action.drag(actor, event));
+            changes.observe(targets, Action.drag(actor, event, platform, targets));
         }
     }
 

@@ -21,6 +21,7 @@
     "StorageExplosionMixin",
     "StorageEntityMixin",
     "StorageVehicleMixin",
+    "VehicleDamageMixin",
     "StoragePacketMixin",
     "StorageCommandMixin",
     "StoragePickupMixin",

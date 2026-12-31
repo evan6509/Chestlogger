@@ -29,6 +29,86 @@ import static com.chestlogger.ContainerGameTests.*;
 
 public final class StorageAuditRegressionGameTests {
     @GameTest
+    public void removalAndUnloadSettleFinalChanges(GameTestHelper helper) throws Exception {
+        var pos = new BlockPos(2, 1, 2);
+        for (String cause : List.of("EXPLOSION", "COMMAND", "UNLOAD")) {
+            helper.setBlock(pos, Blocks.BARREL);
+            var box = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+            box.setItem(0, new ItemStack(Items.DIAMOND, 5));
+            StorageAudit.acknowledge(Storage.block(box));
+            int start = allRecords(helper).size();
+            if (cause.equals("EXPLOSION")) {
+                box.getItem(0).shrink(1);
+                try (var explosion = StorageAudit.scope(null, cause)) { helper.setBlock(pos, Blocks.AIR); }
+            } else try (var command = StorageAudit.scope(null, "COMMAND", Storage.block(box))) {
+                if (cause.equals("COMMAND")) {
+                    box.setItem(0, new ItemStack(Items.GOLD_INGOT, 3));
+                    helper.setBlock(pos, Blocks.AIR);
+                } else {
+                    box.getItem(0).shrink(2);
+                    ServerBlockEntityEvents.BLOCK_ENTITY_UNLOAD.invoker().onUnload(box, helper.getLevel());
+                }
+            }
+            var rows = allRecords(helper).stream().skip(start).toList();
+            boolean correct = switch (cause) {
+                case "COMMAND" -> rows.size() == 4 && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 5
+                        && count(rows, "COMMAND_ADD", "minecraft:gold_ingot") == 3
+                        && count(rows, "COMMAND_CONTENTS", "minecraft:gold_ingot") == 3;
+                case "EXPLOSION" -> rows.size() == 3 && count(rows, "STORAGE_REMOVE", "minecraft:diamond") == 1
+                        && rows.getFirst().get("player_uuid").isEmpty()
+                        && count(rows, "EXPLOSION_CONTENTS", "minecraft:diamond") == 4;
+                default -> rows.size() == 1 && count(rows, "COMMAND_REMOVE", "minecraft:diamond") == 2;
+            };
+            helper.assertTrue(correct, cause + " final changes " + rows);
+        }
+        var player = helper.makeMockServerPlayerInLevel();
+        var ender = player.getEnderChestInventory();
+        ender.setItem(0, new ItemStack(Items.DIAMOND, 6));
+        StorageAudit.acknowledge(Storage.ender(player));
+        int start = allRecords(helper).size();
+        ender.getItem(0).shrink(3);
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents.ENTITY_UNLOAD.invoker().onUnload(player, helper.getLevel());
+        var rows = allRecords(helper).stream().skip(start).toList();
+        helper.assertTrue(StorageAudit.find(ender) == null && count(rows, "STORAGE_REMOVE", "minecraft:diamond") == 3
+                && player.getStringUUID().equals(rows.getFirst().get("storage_owner_uuid")), "Private loss before unload");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void foreignThreadCannotSilenceServer(GameTestHelper helper) throws Exception {
+        var player = helper.makeMockServerPlayerInLevel();
+        var inventory = player.getEnderChestInventory();
+        inventory.setItem(0, new ItemStack(Items.DIAMOND, 4));
+        StorageAudit.acknowledge(Storage.ender(player));
+        var barrier = new java.util.concurrent.CyclicBarrier(2);
+        int start = allRecords(helper).size();
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var task = executor.submit(() -> {
+                try (var ignored = StorageAudit.suspend()) {
+                    StorageAudit.observe(inventory);
+                    barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    return StorageAudit.find(inventory);
+                }
+            });
+            try (var first = StorageAudit.suspend(); var second = StorageAudit.suspend()) {
+                barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                inventory.getItem(0).shrink(1);
+                StorageAudit.observe(inventory);
+            }
+            StorageAudit.observe(inventory);
+            barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            helper.assertTrue(task.get() == null, "No foreign registry access");
+        }
+        inventory.getItem(0).shrink(1);
+        StorageAudit.observe(inventory);
+        var rows = allRecords(helper).stream().skip(start).toList();
+        helper.assertTrue(rows.size() == 2 && count(rows, "STORAGE_REMOVE", "minecraft:diamond") == 2,
+                "Silent edits recorded on both sides of foreign close");
+        helper.succeed();
+    }
+
+    @GameTest
     public void repeatedWritesReadOnlyAtScopeBoundaries(GameTestHelper helper) throws IOException {
         var pos = helper.absolutePos(new BlockPos(2, 1, 2));
         var chest = new ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState()) {

@@ -16,9 +16,14 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class StorageVehicleMixin {
     @WrapMethod(method = "remove")
     private void chestlogger$removed(Entity.RemovalReason reason, Operation<Void> original) {
-        try (var removal = StorageAudit.captureRemoval(Storage.entity((Entity) (Object) this))) {
+        var entity = (Entity) (Object) this;
+        if (!reason.shouldDestroy() || !StorageAudit.onServerThread() || entity.level().isClientSide() || entity.isRemoved()) {
+            original.call(reason);
+            return;
+        }
+        try (var removal = StorageAudit.captureRemoval(Storage.entity(entity))) {
             try (var ignored = StorageAudit.suspend()) { original.call(reason); }
-            if (reason.shouldDestroy()) removal.finish();
+            removal.finish();
         }
     }
     @WrapMethod(method = "destroy")

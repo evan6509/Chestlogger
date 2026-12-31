@@ -21,11 +21,11 @@ public final class HopperTransfer {
         if (destination instanceof CompoundContainer) {
             this.before = new LinkedHashMap<>();
             for (var physical : Containers.inContainer(destination)) {
-                before.put(physical, count(physical.inventory, item));
+                if (!physical.lootPending()) before.put(physical, count(physical.inventory, item));
             }
         } else {
             var physical = StorageAudit.transferStorage(destination);
-            this.before = physical == null ? Map.of() : Map.of(physical, count(physical.inventory, item));
+            this.before = physical == null || physical.lootPending() ? Map.of() : Map.of(physical, count(physical.inventory, item));
         }
     }
 
@@ -45,6 +45,7 @@ public final class HopperTransfer {
         Map<Storage, Integer> additions = new LinkedHashMap<>();
         int added = 0;
         for (var entry : before.entrySet()) {
+            if (entry.getKey().lootPending()) continue;
             int delta = count(entry.getKey().inventory, item) - entry.getValue();
             if (delta > 0) {
                 additions.put(entry.getKey(), delta);

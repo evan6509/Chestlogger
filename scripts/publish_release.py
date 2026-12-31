@@ -73,7 +73,13 @@ def write_changelog(path, version, builds, notes, repository, commit, commits):
         encoding="utf-8")
 
 
+def verify_names(expected, actual):
+    if expected != actual:
+        raise ValueError(f"Release asset mismatch: unexpected {sorted(actual - expected)}, missing {sorted(expected - actual)}")
+
+
 def verify_downloads(assets, downloaded):
+    verify_names({asset.name for asset in assets}, {path.name for path in Path(downloaded).iterdir()})
     for asset in assets:
         if (Path(downloaded) / asset.name).read_bytes() != asset.read_bytes():
             raise ValueError(f"Downloaded release asset differs from the build: {asset.name}")
@@ -96,11 +102,14 @@ def main():
         raise ValueError(f"Multiple releases exist for {tag}")
     existing = matches[0] if matches else None
     validate_target(existing, tag_commit(tag), commit)
+    required = {jar.name for jar in jars} | {"CHANGELOG.md", "SHA256SUMS"}
+    if existing is not None:
+        names = {asset["name"] for asset in existing.get("assets", [])}
+        if names - required:
+            raise ValueError(f"Unexpected release assets: {sorted(names - required)}")
     if existing is not None and not existing["draft"]:
-        required = {jar.name for jar in jars} | {"CHANGELOG.md", "SHA256SUMS"}
         uploaded = {asset["name"] for asset in existing["assets"] if asset["state"] == "uploaded"}
-        if not required <= uploaded:
-            raise ValueError("Published release is missing expected assets; leaving it unchanged")
+        verify_names(required, uploaded)
         print(f"Already published: {existing['html_url']}")
         return
 

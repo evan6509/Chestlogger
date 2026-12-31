@@ -131,6 +131,11 @@ jobs:
           python3 scripts/verify_csv_continuity.py compiled/26.2 compiled/26.3
 
   server_plugin:
+    needs: version
+    if: ${{ !cancelled() && (needs.version.result == 'success' || needs.version.result == 'skipped') }}
+    env:
+      INCLUDE_SERVER_PLUGIN: 'true'
+      CHESTLOGGER_VERSION: ${{ needs.version.outputs.version || '1.0.0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -144,7 +149,7 @@ jobs:
       - name: Build and test the server plugin
         shell: bash
         run: |
-          bash gradlew -p server-plugin --no-daemon --max-workers=1 clean build
+          bash gradlew -p server-plugin --no-daemon --max-workers=1 clean build testPlatforms
       - name: Stage the verified server plugin
         shell: bash
         run: |
@@ -168,6 +173,7 @@ jobs:
             cp "${jars[0]}" "release-files/$name"
           }
           stage_jar server-plugin/build/libs plugin.yml chestlogger-csv-server.jar
+          PYTHONPATH=scripts python3 -c 'from server_asset import server_assets; server_assets("release-files")'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-plugin

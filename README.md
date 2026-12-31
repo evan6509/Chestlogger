@@ -69,13 +69,20 @@ containers. Ender chest item activity identifies the private inventory owner in
 `storage_owner_uuid`; breaking an ender chest block does not remove those private
 items. Initial loaded contents are a baseline, not a new deposit. Unopened loot
 is generated only when vanilla normally generates it, including on destruction.
+Hopper accounting skips each pending half independently. If vanilla opens a half
+during insertion and a complete pair cannot be established, the audit falls back
+to inventory changes from the post-fill baseline.
 
 Clicks, shift-clicks, hotbar swaps, drops, drag placement, menu buttons, and recipe
 placement are compared before and after the action. Identical stacks are totaled
 within each physical inventory, so rearranging slots does not create false item
 movement. Names, enchantments, durability, and other components remain distinct.
-For double chests, each changed item uses the physical half's coordinates;
-open/close records both halves with a shared event ID.
+Mod integrations must replace component values through Minecraft's component
+API. Mutating shared component objects in place can bypass change detection and
+invalidate historical item keys. Such integrations need immutable snapshots.
+Nested clicks and transfers settle earlier changes and resume the enclosing
+operation from the new totals. For double chests, each changed item uses the
+physical half's coordinates. Open and close records share an event ID across halves.
 
 Breaking a filled shulker logs its contents leaving that block's location even
 when they remain inside the dropped box. Likewise, destruction rows describe
@@ -235,7 +242,9 @@ checking unchanged historical bytes, a single schema/header/BOM, cross-dimension
 records, balanced event groups, and malformed-file rejection. It does not open
 Minecraft worlds or establish that world downgrades are safe. CI requires both
 builds and this continuity check before the release job can run. To verify the
-combined download folder, use `python3 scripts/verify_mod_jar.py --pair release`.
+Fabric download folder, use `python3 scripts/verify_mod_jar.py --pair release`.
+For a combined release, also set `INCLUDE_SERVER_PLUGIN=true`,
+`CHESTLOGGER_VERSION` and `GITHUB_SHA` to verify the plugin descriptor.
 See [dual-target validation](docs/dual-target-validation.md) for dependency evidence
 and the implementation verification record.
 
@@ -247,18 +256,21 @@ change the assets or history of that release.
 
 After this workflow is merged, every successful push to `main` (including a PR
 merge) builds both targets, runs their CSV and Minecraft server tests,
-verifies CSV continuity across versions, and publishes a
+verifies CSV continuity across versions, runs all eight plugin API suites, and publishes a
 [GitHub release](https://github.com/evan6509/Chestlogger/releases). Each future paired release
-contains both installable JARs, `CHANGELOG.md`, and `SHA256SUMS`. The release page
-shows the same changelog, generated from commit messages and merged PRs since the
-previous release, plus installation requirements and the source commit.
+contains both Fabric JARs, `chestlogger-csv-server.jar`, `CHANGELOG.md`, and
+`SHA256SUMS`. The server plugin embeds the release version and full commit SHA.
+The release page shows the same changelog, generated from commit messages and
+merged PRs since the previous release, plus installation requirements and the
+source commit.
 
 Release versioning starts at `v1.0.0`; each new release increments the patch
 version from the existing release history. Both future paired JARs use the same
 release version in their embedded version and filename, with their respective
 Minecraft suffixes. Rerunning a commit reuses its release instead of creating a duplicate.
 Failed uploads remain drafts; publication waits until the uploaded files have
-been downloaded and verified against the build. Main pushes are queued so
+been downloaded and verified against the build. Unexpected assets stop retries.
+Review and remove stale draft assets deliberately before retrying. Main pushes are queued so
 version selection and publication do not race. Retrying an older draft leaves a
 newer published stable version marked as **Latest**.
 

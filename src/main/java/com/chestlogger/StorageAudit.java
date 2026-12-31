@@ -5,6 +5,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerBlockEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
@@ -27,13 +28,15 @@ public final class StorageAudit {
     private static Scope active;
     private static int suspended;
 
+    private static volatile Thread serverThread;
+
+    public static boolean onServerThread() { return Thread.currentThread() == serverThread; }
+
     public static void initialize() {
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> serverThread = Thread.currentThread());
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> serverThread = null);
         ServerBlockEntityEvents.BLOCK_ENTITY_LOAD.register((entity, level) -> track(Storage.block(entity)));
-        ServerBlockEntityEvents.BLOCK_ENTITY_UNLOAD.register((entity, level) -> {
-            var storage = stores.get(entity);
-            if (!pendingRemovals.containsKey(entity)) observe(storage);
-            forget(storage);
-        });
+        ServerBlockEntityEvents.BLOCK_ENTITY_UNLOAD.register((entity, level) -> unload(entity));
         ServerChunkEvents.CHUNK_LOAD.register((level, chunk, generated) -> chunk.getBlockEntities().values().forEach(entity ->
                 acknowledge(track(Storage.block(entity)))));
         ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
@@ -42,10 +45,9 @@ public final class StorageAudit {
             if (entity instanceof ServerPlayer player) acknowledge(track(Storage.ender(player)));
         });
         ServerEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
-            if (!pendingRemovals.containsKey(entity) && !destroyedOwners.contains(entity)) observe(stores.get(entity));
-            forget(stores.get(entity));
+            unload(entity);
             destroyedOwners.remove(entity);
-            if (entity instanceof ServerPlayer player) forget(stores.get(player.getEnderChestInventory()));
+            if (entity instanceof ServerPlayer player) unload(player.getEnderChestInventory());
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (ChestLoggerCsv.isLogging()) new ArrayList<>(stores.values()).forEach(StorageAudit::observe);
@@ -53,7 +55,9 @@ public final class StorageAudit {
     }
 
     public static Storage track(Storage storage) {
-        if (storage == null || !ChestLoggerCsv.isLogging()) return storage;
+        if (!onServerThread() || storage == null || storage.owner instanceof BlockEntity block && block.isRemoved()
+                || storage.owner instanceof Entity entity && (entity.isRemoved() || destroyedOwners.contains(entity))) return null;
+        if (!ChestLoggerCsv.isLogging()) return storage;
         var existing = stores.get(storage.owner);
         // Horses can resize their inventory after a chest is attached.
         if (existing != null && existing.inventory == storage.inventory) return existing;
@@ -64,29 +68,58 @@ public final class StorageAudit {
         if (storage.inventory != null) inventories.put(storage.inventory, storage);
         return storage;
     }
-    public static Storage find(Container inventory) { return inventories.get(inventory); }
+    public static Storage find(Container inventory) { return onServerThread() ? inventories.get(inventory) : null; }
     public static void acknowledge(Storage storage) {
         if (storage == null || !ChestLoggerCsv.isLogging()) return;
         storage = track(storage);
-        var contents = storage.contents();
-        if (contents != null) last.put(storage, contents);
+        if (storage != null) advance(storage, storage.contents());
     }
+
+    // All enclosing operations resume from the end of the innermost action.
+    private static void advance(Storage storage, Map<InventorySnapshot.ItemKey, Integer> contents) {
+        if (contents == null || !ChestLoggerCsv.isLogging()) return;
+        last.put(storage, contents);
+        for (var scope = active; scope != null; scope = scope.parent) scope.before.replace(storage, contents);
+    }
+
+    private static Map<InventorySnapshot.ItemKey, Integer> settle(Storage storage) {
+        if (storage == null || !ChestLoggerCsv.isLogging()) return null;
+        var contents = storage.contents();
+        if (contents == null) return null;
+        var scope = active;
+        while (scope != null && !scope.before.containsKey(storage)) scope = scope.parent;
+        if (scope != null) {
+            scope.flush(storage, scope.before.get(storage), contents);
+        } else {
+            var previous = last.get(storage);
+            if (previous == contents) return contents;
+            ChestLoggerCsv.auditChanges(null, storage, previous, contents, "STORAGE_");
+        }
+        advance(storage, contents);
+        return contents;
+    }
+
     static Map<InventorySnapshot.ItemKey, Integer> beforeMenu(Storage storage) {
-        // Settling pending automation already reads the full inventory. A nested action
-        // under suspension still needs its own snapshot without observing the outer one.
-        var observed = suspended == 0 ? observeNow(storage) : null;
-        return observed != null ? observed : storage.contents();
+        return settle(storage);
+    }
+
+    static void beginMenu(ServerPlayer player, Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
+        if (!before.isEmpty()) active = new Scope(player, "MENU", before);
+    }
+
+    static void endMenu(Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
+        if (onServerThread() && active != null && active.before == before) active = active.parent;
     }
 
     static void acknowledgeMenu(Storage storage, Map<InventorySnapshot.ItemKey, Integer> after) {
         if (!ChestLoggerCsv.isLogging() || !stores.containsKey(storage.owner)) return;
         // Entity snapshots follow the current inventory, even if a horse resized mid-click.
         if (storage.owner instanceof Entity entity) storage = track(Storage.entity(entity));
-        if (storage != null) last.put(storage, after);
+        if (storage != null) advance(storage, after);
     }
 
     public static void observe(Storage storage) {
-        if (suspended > 0) return;
+        if (!onServerThread() || suspended > 0) return;
         observeNow(storage);
     }
     /** Explicit baselines precede native extraction, even when its notifications are silenced. */
@@ -94,15 +127,17 @@ public final class StorageAudit {
         if (!ChestLoggerCsv.isLogging()) return;
         for (var container : containers) {
             if (container instanceof CompoundContainer) {
-                Containers.inContainer(container).forEach(StorageAudit::observeNow);
+                Containers.inContainer(container).forEach(StorageAudit::settle);
             } else {
-                observeNow(transferStorage(container));
+                settle(transferStorage(container));
             }
         }
     }
     // Reuse the tracked block adapter, never the observation. Each retry can see new changes.
     static Storage transferStorage(Container container) {
+        if (!onServerThread()) return null;
         if (container instanceof BlockEntity block) {
+            if (block.isRemoved()) return null;
             var storage = stores.get(block);
             if (storage != null && storage.inventory == container
                     && block.getLevel() != null && !block.getLevel().isClientSide()) return storage;
@@ -112,7 +147,7 @@ public final class StorageAudit {
     private static Map<InventorySnapshot.ItemKey, Integer> observeNow(Storage storage) {
         if (storage == null || !ChestLoggerCsv.isLogging()) return null;
         storage = track(storage.owner instanceof Entity entity ? Storage.entity(entity) : storage);
-        if (storage == null || destroyedOwners.contains(storage.owner)) return null;
+        if (storage == null) return null;
         var contents = storage.contents();
         if (contents == null) return null; // Reading unopened loot inventories would change vanilla loot generation.
         if (active != null) {
@@ -126,6 +161,7 @@ public final class StorageAudit {
         return contents;
     }
     public static void observe(Object owner) {
+        if (!onServerThread() || suspended > 0) return;
         // setChanged needs only the first baseline. Scope.prepare still reads fresh totals
         // for nested scopes, and a separate owner may have replaced its inventory.
         if (active != null && owner instanceof Container container) {
@@ -136,24 +172,37 @@ public final class StorageAudit {
         if (owner instanceof BlockEntity entity) observe(Storage.block(entity));
         else if (owner instanceof Container container) observe(find(container));
     }
+    private static void unload(Object owner) {
+        var storage = stores.get(owner);
+        if (!pendingRemovals.containsKey(owner) && !destroyedOwners.contains(owner)) settle(storage);
+        forget(storage);
+    }
+
     public static void forget(Storage storage) {
         if (storage == null) return;
+        for (var scope = active; scope != null; scope = scope.parent) scope.before.remove(storage);
         stores.remove(storage.owner);
         if (storage.inventory != null) inventories.remove(storage.inventory);
         last.remove(storage);
     }
     public static void clear() { stores.clear(); inventories.clear(); last.clear(); destroyedOwners.clear(); pendingRemovals.clear(); active = null; suspended = 0; }
     public static void prepareCommand(Scope scope) {
+        if (!onServerThread()) return;
         for (var storage : new ArrayList<>(stores.values())) scope.prepare(storage);
     }
 
     public static Scope scope(ServerPlayer actor, String cause, Storage... targets) {
+        if (!onServerThread()) return null;
         var scope = new Scope(actor, cause);
         for (var target : targets) scope.prepare(target);
         active = scope;
         return scope;
     }
-    public static Silence suspend() { suspended++; return new Silence(); }
+    public static Silence suspend() {
+        if (!onServerThread()) return null;
+        suspended++;
+        return new Silence();
+    }
     public static final class Silence implements AutoCloseable {
         @Override public void close() { suspended = Math.max(0, suspended - 1); }
     }
@@ -161,22 +210,19 @@ public final class StorageAudit {
         private final Scope parent = active;
         public final ServerPlayer actor;
         public final String cause;
-        private final Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before = new LinkedHashMap<>();
+        private final Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before;
         private final java.util.Set<Storage> attributed = new java.util.HashSet<>();
-        private Scope(ServerPlayer actor, String cause) { this.actor = actor; this.cause = cause; }
+        private Scope(ServerPlayer actor, String cause) { this(actor, cause, new LinkedHashMap<>()); }
+        private Scope(ServerPlayer actor, String cause, Map<Storage, Map<InventorySnapshot.ItemKey, Integer>> before) {
+            this.actor = actor;
+            this.cause = cause;
+            this.before = before;
+        }
         public void prepare(Storage storage) {
             if (storage == null) return;
-            Map<InventorySnapshot.ItemKey, Integer> contents = null;
-            var previous = active;
-            active = parent;
-            // Settling pending changes already reads the complete before state.
-            try { if (suspended == 0) contents = observeNow(storage); } finally { active = previous; }
-            storage = track(storage);
-            if (contents == null) contents = storage.contents();
-            if (parent != null && contents != null && parent.before.containsKey(storage)) {
-                parent.flush(storage, parent.before.get(storage), contents);
-                parent.before.put(storage, contents);
-            }
+            storage = track(storage.owner instanceof Entity entity ? Storage.entity(entity) : storage);
+            if (storage == null) return;
+            var contents = settle(storage);
             if (contents != null) before.put(storage, contents);
             // Command scopes already attribute every tracked storage to their actor.
             if (!cause.equals("COMMAND")) attributed.add(storage);
@@ -188,41 +234,36 @@ public final class StorageAudit {
                 var after = entry.getKey().contents();
                 flush(entry.getKey(), entry.getValue(), after);
                 if (!ChestLoggerCsv.isLogging()) return;
-                if (after != null) last.put(entry.getKey(), after);
-                if (parent != null && after != null && parent.before.containsKey(entry.getKey())) parent.before.put(entry.getKey(), after);
+                advance(entry.getKey(), after);
             }
         }
         private void flush(Storage storage, Map<InventorySnapshot.ItemKey, Integer> before, Map<InventorySnapshot.ItemKey, Integer> after) {
-            boolean known = cause.equals("COMMAND") || attributed.contains(storage);
+            boolean known = cause.equals("COMMAND") || cause.equals("MENU") || attributed.contains(storage);
             ChestLoggerCsv.auditChanges(known ? actor : null, storage, before, after,
                     known ? cause.equals("COMMAND") ? "COMMAND_" : "" : "STORAGE_");
         }
     }
 
     public static Map<InventorySnapshot.ItemKey, Integer> beforeRemoval(Storage storage) {
-        if (storage == null) return null;
         storage = track(storage);
-        if (active != null && active.before.containsKey(storage)) return active.before.get(storage);
-        var contents = storage.contents();
+        if (storage == null) return null;
+        // Capture immediately before vanilla clears or drops contents, independently of command entry.
+        var contents = settle(storage);
         if (contents != null) return contents;
         return last.get(storage);
     }
     public static void removed(Storage storage, Map<InventorySnapshot.ItemKey, Integer> contents) {
-        if (storage == null) return;
+        if (!onServerThread() || storage == null) return;
         String action = active == null ? "DESTROY" : active.cause;
         if (!java.util.Set.of("BREAK", "EXPLOSION", "COMMAND", "DESTROY").contains(action)) action = "DESTROY";
         ChestLoggerCsv.destroyed(active == null ? null : active.actor, storage, contents, action);
         if (storage.owner instanceof Entity) destroyedOwners.add(storage.owner);
-        if (active != null) active.before.remove(storage);
         forget(storage);
     }
     public static void entityRemoved(Entity entity, Entity.RemovalReason reason) {
-        if (suspended > 0 || !reason.shouldDestroy() || destroyedOwners.contains(entity)) return;
+        if (!onServerThread() || entity.level().isClientSide() || suspended > 0 || !reason.shouldDestroy() || destroyedOwners.contains(entity)) return;
         var storage = track(Storage.entity(entity));
-        if (storage != null) {
-            removed(storage, beforeRemoval(storage));
-            destroyedOwners.add(entity);
-        }
+        if (storage != null) removed(storage, beforeRemoval(storage));
     }
 
     public static Removal captureRemoval(Storage storage) { return new Removal(storage); }
@@ -230,9 +271,9 @@ public final class StorageAudit {
         public final Storage storage;
         private Map<InventorySnapshot.ItemKey, Integer> contents;
         private Removal(Storage storage) {
-            this.storage = storage;
-            contents = beforeRemoval(storage);
-            if (storage != null) pendingRemovals.computeIfAbsent(storage.owner, ignored -> new ArrayList<>()).add(this);
+            this.storage = track(storage);
+            contents = beforeRemoval(this.storage);
+            if (this.storage != null) pendingRemovals.computeIfAbsent(this.storage.owner, ignored -> new ArrayList<>()).add(this);
         }
         public void finish() {
             if (storage != null && !destroyedOwners.contains(storage.owner)) removed(storage, contents);
@@ -247,7 +288,7 @@ public final class StorageAudit {
         }
     }
     public static void lootGenerated(Container container) {
-        if (!ChestLoggerCsv.isLogging()) return;
+        if (!onServerThread() || !ChestLoggerCsv.isLogging()) return;
         var storage = Containers.resolve(container);
         if (storage == null) return;
         var contents = storage.contents();
@@ -255,6 +296,6 @@ public final class StorageAudit {
         last.put(storage, contents);
         var pending = pendingRemovals.get(storage.owner);
         if (pending != null) for (var removal : pending) if (removal.contents == null) removal.contents = contents;
-        if (active != null && !active.before.containsKey(storage)) active.before.put(storage, contents);
+        if (active != null && !active.cause.equals("MENU") && !active.before.containsKey(storage)) active.before.put(storage, contents);
     }
 }

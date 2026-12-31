@@ -132,6 +132,7 @@ class AuditTest {
         try (var in = resource.openStream()) {
             var description = new PluginDescriptionFile(in);
             assertEquals(ChestLogger.class, Class.forName(description.getMain()));
+            assertEquals(System.getProperty("pluginVersion"), description.getVersion());
             assertEquals("26.2", description.getAPIVersion());
             assertTrue(description.getCommands().containsKey("chestlogger"));
         }
@@ -170,6 +171,8 @@ class AuditTest {
         when(drag.getRawSlots()).thenReturn(Set.of(1, 2));
         var cursor = diamonds(4);
         when(drag.getOldCursor()).thenReturn(cursor);
+        var deposited = diamonds(2);
+        when(drag.getNewItems()).thenReturn(Map.of(1, deposited, 2, deposited));
         listener.drag(drag); // delimit previous click before the scheduled tick
         var named = diamonds(1);
         var meta = mock(ItemMeta.class);
@@ -193,6 +196,167 @@ class AuditTest {
         assertEquals("-8", rows.getFirst().get(7));
         assertTrue(rows.get(3).get(17).contains("\"count\":1"));
         assertTrue(rows.get(3).get(17).contains("custom_name"));
+    }
+
+    @Test void outgoingOffersOnlyAccountForConfirmedQuantities() throws Exception {
+        for (int accepted : List.of(0, 1, 2)) {
+            int start = rows().size();
+            var source = new Box(10, Material.CHEST, diamonds(20));
+            var destination = new Box(11, Material.HOPPER);
+            open(source.inventory);
+            click(source.inventory, diamonds(20));
+            source.set(diamonds(10));
+            var move = mock(InventoryMoveItemEvent.class);
+            when(move.getSource()).thenReturn(source.inventory);
+            when(move.getDestination()).thenReturn(destination.inventory);
+            when(move.getInitiator()).thenReturn(destination.inventory);
+            var offer = diamonds(2);
+            when(move.getItem()).thenReturn(offer);
+            listener.move(move);
+            destination.set(diamonds(accepted));
+            listener.move(move);
+            destination.set(diamonds(accepted + 1));
+            source.set(diamonds(9 - accepted));
+            if (accepted == 1) Collections.reverse(tasks);
+            tick();
+            var rows = rows().stream().skip(start).toList();
+            assertEquals(accepted + 1, rows.stream().filter(r -> r.get(12).equals("HOPPER_ADD"))
+                    .mapToInt(r -> Integer.parseInt(r.get(16))).sum());
+            var withdrawals = rows.stream().filter(r -> r.get(12).equals("REMOVE")).toList();
+            assertEquals(1, withdrawals.size());
+            assertTrue(withdrawals.stream().allMatch(r -> r.get(10).equals("Alex") && r.get(16).equals("-10")));
+            assertFalse(actions(rows).contains("STORAGE_REMOVE"));
+        }
+    }
+
+    DoubleChestInventory pair(Box left, Box right) {
+        var pair = mock(DoubleChestInventory.class);
+        when(pair.getLeftSide()).thenReturn(left.inventory);
+        when(pair.getRightSide()).thenReturn(right.inventory);
+        when(pair.getSize()).thenReturn(54);
+        return pair;
+    }
+
+    @Test void doubleSourceKeepsUnpairedLossAndKnownWithdrawal() throws Exception {
+        var left = new Box(7, Material.CHEST, diamonds(20));
+        var right = new Box(8, Material.CHEST);
+        var source = pair(left, right);
+        var target = new Box(9, Material.HOPPER);
+        open(source);
+        click(source, diamonds(20));
+        var move = mock(InventoryMoveItemEvent.class);
+        when(move.getSource()).thenReturn(source);
+        when(move.getInitiator()).thenReturn(target.inventory);
+        when(move.getDestination()).thenReturn(target.inventory);
+        var offer = diamonds(1);
+        when(move.getItem()).thenReturn(offer);
+        listener.move(move);
+        left.set(diamonds(9));
+        target.set(offer);
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "OPEN", "STORAGE_ADD", "REMOVE", "STORAGE_REMOVE"), actions(rows));
+        assertEquals("-10", rows.get(3).get(16));
+        assertEquals("-1", rows.get(4).get(16));
+        assertEquals("", rows.get(4).get(10));
+    }
+
+    @Test void directSlotsAndMixedDragsUsePhysicalBudgetsInEitherOrder() throws Exception {
+        var left = new Box(7, Material.CHEST);
+        var right = new Box(8, Material.CHEST);
+        var pair = pair(left, right);
+        open(pair);
+        for (boolean reverse : List.of(true, false)) {
+            left.set(diamonds(6));
+            right.set(diamonds(6));
+            var event = mock(InventoryClickEvent.class);
+            when(event.getInventory()).thenReturn(pair);
+            when(event.getRawSlot()).thenReturn(27);
+            when(event.getWhoClicked()).thenReturn(player);
+            var two = diamonds(2);
+            when(event.getCurrentItem()).thenReturn(two);
+            when(event.getAction()).thenReturn(InventoryAction.PICKUP_ALL);
+            listener.click(event);
+            left.set(diamonds(4));
+            right.set(diamonds(4));
+            if (reverse) Collections.reverse(tasks);
+            tick();
+            var drag = mock(InventoryDragEvent.class);
+            when(drag.getInventory()).thenReturn(pair);
+            when(drag.getWhoClicked()).thenReturn(player);
+            when(drag.getRawSlots()).thenReturn(Set.of(0, 27, 54));
+            var cursor = diamonds(5);
+            var three = diamonds(3);
+            when(drag.getOldCursor()).thenReturn(cursor);
+            when(pair.getItem(27)).thenReturn(two);
+            when(drag.getNewItems()).thenReturn(Map.of(0, two, 27, three, 54, two));
+            listener.drag(drag);
+            left.set(diamonds(8));
+            right.set(diamonds(7));
+            if (reverse) Collections.reverse(tasks);
+            tick();
+        }
+        var rows = rows();
+        assertEquals(List.of("8", "8"), rows.stream().filter(r -> r.get(12).equals("REMOVE")).map(r -> r.get(7)).toList());
+        assertEquals(List.of("7", "7"), rows.stream().filter(r -> r.get(12).equals("STORAGE_REMOVE")).map(r -> r.get(7)).toList());
+        assertEquals(List.of("7:2", "7:2", "8:1", "8:1"), rows.stream().filter(r -> r.get(12).equals("ADD"))
+                .map(r -> r.get(7) + ":" + r.get(16)).sorted().toList());
+    }
+
+    @Test void unavailableDestinationKeepsOnlyOfferedLossUnattributed() throws Exception {
+        var box = new Box(7, Material.CHEST, diamonds(20));
+        var changes = new Changes(new Platform(plugin), log);
+        var source = Storage.resolve(new Platform(plugin), box.inventory);
+        changes.observe(source, new Changes.Action(Actor.of(player), null, diamonds(20), null));
+        changes.transfer(source, List.of(), diamonds(1));
+        box.set(diamonds(9));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("REMOVE", "STORAGE_REMOVE"), actions(rows));
+        assertEquals("-10", rows.getFirst().get(16));
+        assertEquals("-1", rows.getLast().get(16));
+        assertEquals("", rows.getLast().get(10));
+    }
+
+    @Test void oldRetirementCannotDiscardReplacementOwner() throws Exception {
+        var retired = new ArrayList<Runnable>();
+        var platform = new Platform(plugin) {
+            @Override void next(Location at, org.bukkit.entity.Entity entity, Runnable task, Runnable discard) {
+                tasks.add(task);
+                retired.add(discard);
+            }
+        };
+        var changes = new Changes(platform, log);
+        var inventory = mock(Inventory.class);
+        var site = new Site("minecraft:overworld", "minecraft:ender_chest", 1, 60, 2, null, player.getUniqueId());
+        var at = new Location(world, 1, 60, 2);
+        var stack = diamonds(5);
+        when(inventory.getContents()).thenReturn(new ItemStack[]{stack});
+        for (var owner : List.of(player, mock(Player.class))) {
+            when(owner.getEnderChest()).thenReturn(inventory);
+            when(owner.isValid()).thenReturn(true);
+            when(owner.isOnline()).thenReturn(true);
+            var storage = new Storage(site, at, owner);
+            changes.observe(List.of(storage), new Changes.Action(Actor.of(player), null, stack, null));
+        }
+        assertEquals(2, tasks.size());
+        retired.getFirst().run();
+        when(inventory.getContents()).thenReturn(new ItemStack[0]);
+        tick();
+        assertEquals(List.of("REMOVE"), actions(rows()));
+        assertEquals("-5", rows().getFirst().get(16));
+    }
+
+    @Test void burstUsesOneWakeupAndKeepsEachDelta() throws Exception {
+        var box = new Box(7, Material.CHEST, diamonds(64));
+        open(box.inventory);
+        for (int count = 64; count > 0; count--) {
+            click(box.inventory, diamonds(count));
+            box.set(diamonds(count - 1));
+        }
+        assertEquals(1, tasks.size());
+        tick();
+        assertEquals(64, rows().stream().filter(r -> r.get(12).equals("REMOVE") && r.get(16).equals("-1")).count());
     }
 
     @Test void hopperCountsOnlyConfirmedIncreasesAndLinksEndpoints() throws Exception {
