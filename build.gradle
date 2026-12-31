@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.17.14'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
 }
 
 // One pinned tuple per target; direct dependency overrides can mix incompatible games.
@@ -59,8 +59,12 @@ check.dependsOn csvTest
 // The verification runner above is dependency-free; Minecraft tests run separately.
 tasks.named('test') { enabled = false }
 
+// The command execution ABI and test slot constructor changed in Minecraft 26.4.
+def apiSource = target in ['26.2', '26.3'] ? 'mc26.2' : 'mc26.4'
 sourceSets {
+    main.java.srcDir "src/${apiSource}/main/java"
     gametest {
+        java.srcDir "src/${apiSource}/gametest/java"
         java.srcDir 'src/test/java'
         compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
         runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output

@@ -1,7 +1,8 @@
 # Chest Logger CSV
 
-A Fabric mod with separate builds for **Minecraft 26.2 and 26.3** that records player container placements,
-inventory activity, destruction, and automatic inventory changes in one CSV file per world:
+Chest Logger CSV is a Fabric mod for **Minecraft Java 26.2, 26.3, 26.4, and 26.4.1**.
+It records player container placements, inventory activity, destruction, and
+automatic inventory changes in one CSV file per world.
 
 ```text
 <world folder>/ChestLog/chestlog.csv
@@ -12,20 +13,21 @@ restarts. There are no per-chest text files or daily rotations.
 
 ## Install
 
-1. Use Java **25 or newer**, Fabric Loader **0.19.3 or newer**, and the
-   Fabric API build for your Minecraft version:
+1. Use Java **25 or newer**. Choose the Fabric Loader, Fabric API, and Chest
+   Logger CSV JAR for your exact Minecraft version. The last two rows are
+   separate builds even though the game versions differ by one patch.
 
-   | Minecraft | Minimum Fabric API (numeric version) | Build pin | Installable JAR suffix |
-   | --- | --- | --- | --- |
-   | 26.2 | 0.154.2 | 0.154.2+26.2 | `+mc26.2.jar` |
-   | 26.3 (development) | 0.164.0 | 0.165.0+26.3 | `+mc26.3.jar` |
+   | Minecraft | Minimum Loader | Minimum Fabric API | Fabric API build pin | Installable JAR suffix |
+   | --- | --- | --- | --- | --- |
+   | 26.2 | 0.19.3 | 0.154.2 | 0.154.2+26.2 | `+mc26.2.jar` |
+   | 26.3 | 0.19.3 | 0.164.0 | 0.165.0+26.3 | `+mc26.3.jar` |
+   | 26.4 | 0.20.1 | 0.169.4 | 0.169.4+26.4 | `+mc26.4.jar` |
+   | 26.4.1 | 0.20.1 | 0.170.1 | 0.170.1+26.4.1 | `+mc26.4.1.jar` |
 
-2. The published [v1.0.1 release](https://github.com/evan6509/Chestlogger/releases/tag/v1.0.1)
-   contains only `chestlogger-csv-1.0.1+mc26.2.jar` (plus `CHANGELOG.md` and
-   `SHA256SUMS`). Minecraft 26.3 is not yet a release asset. For 26.3, build
-   locally with `-Pminecraft_target=26.3` as described below, or use the
-   `chestlogger-csv-26.3` artifact from a successful workflow run of this
-   development branch. Put the matching JAR in the server's `mods` folder.
+2. Look for the matching JAR in [Releases](https://github.com/evan6509/Chestlogger/releases).
+   If it hasn't been published, [build it locally](#build-and-verify) or use
+   the `chestlogger-csv-<target>` artifact from a successful workflow run
+   for this source revision. Put it in the server's `mods` folder.
    For singleplayer, put it in your Minecraft instance's `mods` folder.
 3. Make sure no other container logger is installed to prevent overlapping logs,
    then restart the server or open your singleplayer world.
@@ -189,31 +191,29 @@ commands, and ground pickups.
 
 ## Build and verify
 
-With Java 25 installed, the default target is 26.2. `targets.json` pins the
-Minecraft/Loader/API matrix; direct dependency overrides are rejected. Loom
-1.17.14 and Gradle 9.6.1 are shared by both targets.
+The default target is 26.2. `targets.json` pins the game, Loader, and API
+versions. Gradle rejects individual dependency overrides. All targets use
+Java 25, Loom 1.20.2, and the Gradle 9.9.4 wrapper.
 
-Run each target from a **separate checkout or copied source workspace**, with
-separate Gradle homes and project caches (Loom also stores project-local state).
-Run the following inside each workspace, replacing `26.2` with `26.3` for the
-second copy:
+Use a separate source workspace, Gradle home, and project cache for each game
+version because Loom stores project-local state. Run builds sequentially,
+setting `target` to the version you want in each workspace.
 
 ```sh
-GRADLE_USER_HOME="$PWD/.gradle/user-26.2" ./gradlew --project-cache-dir .gradle/project-26.2 --no-daemon --max-workers=1 -Pminecraft_target=26.2 clean build runGametest
-CHESTLOGGER_TARGET=26.2 python3 scripts/verify_mod_jar.py build/26.2/libs
+target=26.4
+GRADLE_USER_HOME="$PWD/.gradle/user-$target" ./gradlew --project-cache-dir ".gradle/project-$target" --no-daemon --max-workers=1 -Pminecraft_target="$target" clean build runGametest
+CHESTLOGGER_TARGET="$target" python3 scripts/verify_mod_jar.py "build/$target/libs"
 ```
 
-Do not run the two Gradle builds concurrently. Installable artifacts are
-`build/26.2/libs/chestlogger-csv-<version>+mc26.2.jar` and
-`build/26.3/libs/chestlogger-csv-<version>+mc26.3.jar`. Each declares exactly its
-Minecraft version. The API minimum uses the numeric API version because Fabric
-Loader ignores the `+26.x` suffix during dependency comparison.
+The installable file is `build/<target>/libs/chestlogger-csv-<version>+mc<target>.jar`.
+Each JAR requires its exact game version. The minimum API version is numeric
+because Fabric Loader ignores build metadata such as `+26.4` in comparisons.
+The 26.3 build keeps its previously tested API minimum of `0.164.0`.
 
-The 26.3 build pins Fabric API `0.165.0+26.3` while retaining the backward-
-compatible numeric minimum `0.164.0`. The initial port was tested on 0.164;
-an independent clean rebuild on 2026-10-24 also passed with the refreshed 0.165
-pin. Both 26.2 and 26.3 passed their GameTests and package audits; details are
-in the dated follow-up in the validation record.
+Minecraft 26.4 changed how commands are parsed and executed. The build
+selects the command mixin and test adapters in `src/mc26.2` for 26.2 and
+26.3, or `src/mc26.4` for 26.4 and 26.4.1. All targets share the storage
+audit, inventory tracking, and CSV implementation.
 
 `build` runs a standalone CSV verification
 suite covering inventory deltas, escaping, Unicode, formula protection, flush,
@@ -231,37 +231,36 @@ not included in the installable JAR.
 The tests use simulated server players. Manual testing with connected clients
 and a production modpack remains separate from these checks.
 
-To verify shared CSV compatibility after compiling both isolated workspaces:
+After building each target, pass the four build directories to the CSV
+continuity check in game version order.
 
 ```sh
-python3 scripts/verify_csv_continuity.py /path/to/26.2/build/26.2 /path/to/26.3/build/26.3
+python3 scripts/verify_csv_continuity.py \
+  /path/to/26.2/build/26.2 /path/to/26.3/build/26.3 \
+  /path/to/26.4/build/26.4 /path/to/26.4.1/build/26.4.1
 ```
 
-This runs separate JVMs in 26.2 → 26.3 → 26.2 order against one temporary CSV,
-checking unchanged historical bytes, a single schema/header/BOM, cross-dimension
-records, balanced event groups, and malformed-file rejection. It does not open
-Minecraft worlds or establish that world downgrades are safe. CI requires both
-builds and this continuity check before the release job can run. To verify the
-combined download folder, use `python3 scripts/verify_mod_jar.py --pair release`.
-See [dual-target validation](docs/dual-target-validation.md) for dependency evidence
-and the implementation verification record.
+Each writer runs in a separate JVM. The check goes from 26.2 through 26.4.1
+and back to 26.2 using one temporary CSV. It checks historical bytes, a single
+header and BOM, balanced event groups, and malformed-file rejection. It does
+not open Minecraft worlds or establish that world downgrades are safe.
+
+Use `python3 scripts/verify_mod_jar.py --all release` to check a directory
+containing one installable JAR per target. See the [26.4 and 26.4.1 port
+checks](docs/26.4-validation.md) and the [original 26.2 and 26.3 validation
+record](docs/dual-target-validation.md) for details.
 
 ## Automated releases
 
-The existing published `v1.0.1` contains only the 26.2 JAR. The paired-release
-workflow on this development branch describes future releases; it does not
-change the assets or history of that release.
-
-After this workflow is merged, every successful push to `main` (including a PR
-merge) builds both targets, runs their CSV and Minecraft server tests,
-verifies CSV continuity across versions, and publishes a
-[GitHub release](https://github.com/evan6509/Chestlogger/releases). Each future paired release
-contains both installable JARs, `CHANGELOG.md`, and `SHA256SUMS`. The release page
-shows the same changelog, generated from commit messages and merged PRs since the
+On a push to `main`, the workflow builds all four targets and runs their
+CSV and Minecraft server tests. Publication requires all builds and the
+cross-version CSV continuity check to pass. Each new release contains four
+installable JARs, `CHANGELOG.md`, and `SHA256SUMS`. The release page shows
+the same changelog, generated from commit messages and merged PRs since the
 previous release, plus installation requirements and the source commit.
 
-Release versioning starts at `v1.0.0`; each new release increments the patch
-version from the existing release history. Both future paired JARs use the same
+Release versioning starts at `v1.0.0`. Each new release increments the patch
+version from the existing release history. All JARs use the same
 release version in their embedded version and filename, with their respective
 Minecraft suffixes. Rerunning a commit reuses its release instead of creating a duplicate.
 Failed uploads remain drafts; publication waits until the uploaded files have

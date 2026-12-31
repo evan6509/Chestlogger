@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from release_version import parse_version, stable_releases, tag_commit
-from verify_mod_jar import verify_pair
+from verify_mod_jar import verify_all
 
 
 def gh(*args):
@@ -89,7 +89,7 @@ def main():
         raise ValueError("Release tag does not match the selected mod version")
     repository = os.environ["GITHUB_REPOSITORY"]
     commit = os.environ["GITHUB_SHA"]
-    builds = verify_pair(directory, version)
+    builds = verify_all(directory, version)
     jars = [jar for jar, _ in builds]
     pages = json.loads(gh("api", f"repos/{repository}/releases?per_page=100", "--paginate", "--slurp"))
     releases = [release for page in pages for release in page]
@@ -125,7 +125,8 @@ def main():
         f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
         for asset in [*jars, changelog]), encoding="utf-8")
     assets = [*jars, changelog, checksums]
-    title = f"Chest Logger CSV {version} (Minecraft 26.2 and 26.3)"
+    games = ", ".join(metadata["depends"]["minecraft"] for _, metadata in builds)
+    title = f"Chest Logger CSV {version} (Minecraft {games})"
     if existing is None:
         gh("release", "create", tag, *(str(asset) for asset in assets), "--repo", repository,
            "--title", title, "--notes-file", str(changelog), "--target", commit, "--draft")
@@ -147,7 +148,7 @@ def main():
     print(f"Published: {url}")
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            summary.write(f"Published [{tag}]({url}) with both installable JARs, changelog, and checksums.\n")
+            summary.write(f"Published [{tag}]({url}) with {len(jars)} installable JARs, changelog, and checksums.\n")
 
 
 if __name__ == "__main__":

@@ -131,6 +131,8 @@ class JarTests(unittest.TestCase):
         scope = "com/chestlogger/StorageAudit$Scope"
         classes.update([COMMAND, scope])
         handler = ("chestlogger$command", INSTANCE, 0x02)
+        if target in ("26.4", "26.4.1"):
+            handler = ("chestlogger$command", STATIC, 0x0a)
         with ZipFile(jar, "w") as archive:
             archive.writestr("fabric.mod.json", json.dumps(metadata))
             for config in metadata["mixins"]:
@@ -304,9 +306,13 @@ class PublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             calls = self.run_publication(folder)
             creation = next(call for call in calls if call[:2] == ("release", "create"))
-            self.assertIn(str(Path(folder) / "chestlogger-csv-1.0.0+mc26.3.jar"), creation)
-            self.assertIn("mc26.3.jar", (Path(folder) / "SHA256SUMS").read_text())
-            self.assertIn("0.164.0", (Path(folder) / "CHANGELOG.md").read_text())
+            title = creation[creation.index("--title") + 1]
+            for target, pins in TARGETS.items():
+                name = f"chestlogger-csv-1.0.0+mc{target}.jar"
+                self.assertIn(str(Path(folder) / name), creation)
+                self.assertIn(name, (Path(folder) / "SHA256SUMS").read_text())
+                self.assertIn(pins["api_min"], (Path(folder) / "CHANGELOG.md").read_text())
+                self.assertIn(target, title)
             self.assertIn("--draft", creation)
             self.assertIn(COMMIT, creation)
             download = next(i for i, call in enumerate(calls) if call[:2] == ("release", "download"))
@@ -318,16 +324,11 @@ class PublicationTests(unittest.TestCase):
             self.assertIn("SHA256SUMS", " ".join(creation))
 
     def test_corrupt_download_is_not_published(self):
-        with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError, "differs from the build"):
-                self.run_publication(folder, corrupt="26.2")
-            self.assertFalse(any("--draft=false" in call for call in self.calls))
-
-    def test_corrupt_second_target_is_not_published(self):
-        with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError, "differs from the build"):
-                self.run_publication(folder, corrupt="26.3")
-            self.assertFalse(any("--draft=false" in call for call in self.calls))
+        for target in TARGETS:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, "differs from the build"):
+                    self.run_publication(folder, corrupt=target)
+                self.assertFalse(any("--draft=false" in call for call in self.calls))
 
     def test_missing_target_stops_before_any_github_call(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -336,7 +337,7 @@ class PublicationTests(unittest.TestCase):
                        GITHUB_REPOSITORY="example/chestlogger", GITHUB_SHA=COMMIT)
             with patch.dict(os.environ, env), patch("sys.argv", ["publish_release.py", folder]), \
                     patch.object(publish_release, "gh") as github:
-                with self.assertRaisesRegex(ValueError, "exact target pair"):
+                with self.assertRaisesRegex(ValueError, "exact target set"):
                     publish_release.main()
                 github.assert_not_called()
 
@@ -400,8 +401,8 @@ class PublicationTests(unittest.TestCase):
 
     def test_published_rerun_does_not_modify_assets(self):
         existing = release("v1.0.0", COMMIT)
-        existing["assets"] = [dict(name=name, state="uploaded") for name in
-                              ["chestlogger-csv-1.0.0+mc26.2.jar", "chestlogger-csv-1.0.0+mc26.3.jar", "CHANGELOG.md", "SHA256SUMS"]]
+        jars = [f"chestlogger-csv-1.0.0+mc{target}.jar" for target in TARGETS]
+        existing["assets"] = [dict(name=name, state="uploaded") for name in [*jars, "CHANGELOG.md", "SHA256SUMS"]]
         with tempfile.TemporaryDirectory() as folder:
             calls = self.run_publication(folder, existing=existing, releases=[release("v1.0.1")])
             self.assertFalse(any(call[0] == "release" for call in calls))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run independently compiled 26.2 → 26.3 → 26.2 writers without a game world."""
+"""Run independently compiled CSV writers in forward and reverse order without a game world."""
 from codecs import BOM_UTF8
 import csv
 import io
@@ -18,13 +18,16 @@ HEADER = (
 ).split(',')
 
 
-def run_writers(build262, build263, folder):
+def run_writers(builds, folder):
+    if len(builds) < 2:
+        raise ValueError('Provide build directories for at least two Minecraft versions')
     previous = b''
-    targets = ['26.2', '26.3', '26.2']
-    for index, build in enumerate((build262, build263, build262), 1):
+    round_trip = [*builds, *reversed(builds[:-1])]
+    targets = [build.name for build in round_trip]
+    for index, build in enumerate(round_trip, 1):
         classpath = os.pathsep.join(str(build / 'classes/java' / kind) for kind in ('main', 'test'))
         subprocess.run(['java', '-cp', classpath, 'com.chestlogger.csv.CsvContinuityWriter',
-                        str(folder), targets[index - 1]], check=True)
+                        str(folder), build.name], check=True)
         previous = validate_step(folder / 'ChestLog/chestlog.csv', previous, targets[:index])
 
     return previous
@@ -76,10 +79,11 @@ def validate_step(path, previous, targets):
 
 def main():
     with tempfile.TemporaryDirectory(prefix='chestlogger-continuity-') as folder:
-        result = run_writers(Path(sys.argv[1]), Path(sys.argv[2]), Path(folder))
+        builds = [Path(arg) for arg in sys.argv[1:]]
+        result = run_writers(builds, Path(folder))
         if not result:
             raise ValueError('Writers did not produce CSV output')
-    print('26.2 → 26.3 → 26.2 continuity passed: six records, unchanged prefixes, one schema/BOM, balanced groups')
+    print('CSV continuity passed across', ', '.join(build.name for build in builds), 'and back')
 
 
 if __name__ == '__main__':
