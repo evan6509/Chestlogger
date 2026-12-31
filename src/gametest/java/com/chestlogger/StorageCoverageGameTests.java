@@ -448,14 +448,19 @@ public final class StorageCoverageGameTests {
         player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.SURVIVAL);
         var pos = Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2)));
         var stack = new ItemStack(Items.DIAMOND, 7);
-        var item = new ItemEntity(helper.getLevel(), pos.x, pos.y, pos.z, stack.copy());
+        var item = new ItemEntity(helper.getLevel(), pos.x, pos.y, pos.z, stack.copy()) {
+            int reads;
+            @Override public ItemStack getItem() { reads++; return super.getItem(); }
+        };
         helper.getLevel().addFreshEntity(item);
         int start = allRecords(helper).size();
+        item.reads = 0;
         item.setDefaultPickUpDelay();
         item.playerTouch(player);
         item.setNoPickUpDelay();
         item.setTarget(java.util.UUID.randomUUID());
         item.playerTouch(player);
+        helper.assertTrue(item.reads == 2, "Only vanilla reads the stack on two blocked touches");
         helper.assertTrue(!item.isRemoved() && ItemStack.matches(stack, item.getItem()) && player.getInventory().isEmpty(),
                 "Pickup delay and a different target both prevent collection");
         helper.assertTrue(allRecords(helper).size() == start, "Blocked touches produce no rows");
@@ -564,6 +569,8 @@ public final class StorageCoverageGameTests {
         BlockPos pos = new BlockPos(2, 1, 2);
         helper.setBlock(pos, Blocks.CHEST);
         var chest = helper.getBlockEntity(pos, RandomizableContainerBlockEntity.class);
+        // Existing inventories also can acquire loot tables after tracking began.
+        StorageAudit.acknowledge(Storage.block(chest));
         chest.setLootTable(BuiltInLootTables.SIMPLE_DUNGEON);
         chest.setLootTableSeed(12345);
         var player = helper.makeMockServerPlayerInLevel();
@@ -642,6 +649,77 @@ public final class StorageCoverageGameTests {
         helper.assertTrue(rows.size() == 2 && count(rows, "HOPPER_ADD", "minecraft:gold_ingot") == 3
                         && count(rows, "HOPPER_REMOVE", "minecraft:gold_ingot") == 3, "Pickup has balanced, unduplicated rows");
         helper.assertTrue(rows.getFirst().get("entity_uuid").equals(item.getStringUUID()), "Ground-item identity retained");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void poweredShelfSwapAttributesEveryParticipatingBlock(GameTestHelper helper) throws IOException {
+        var player = helper.makeMockServerPlayerInLevel();
+        player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.SURVIVAL);
+        var first = new BlockPos(2, 2, 2);
+        var pos = first.east(2);
+        for (int i = 0; i < 3; ++i) {
+            helper.setBlock(first.east(i).below(), Blocks.REDSTONE_BLOCK);
+            helper.setBlock(first.east(i), Blocks.OAK_SHELF.defaultBlockState()
+                    .setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.NORTH)
+                    .setValue(BlockStateProperties.POWERED, true));
+        }
+        var shelf = helper.getBlockEntity(pos, ShelfBlockEntity.class);
+        shelf.setItem(1, new ItemStack(Items.DIAMOND, 4));
+        StorageAudit.acknowledge(Storage.block(shelf));
+        int start = allRecords(helper).size();
+        interact(helper, player, first, 0.5, 0.5);
+        helper.assertTrue(shelf.getItem(1).isEmpty(), "Vanilla swapped the far powered shelf");
+        StorageAudit.observe(Storage.block(shelf));
+        var all = allRecords(helper);
+        var rows = at(all.subList(start, all.size()), shelf.getBlockPos());
+        helper.assertTrue(rows.size() == 1 && count(rows, "REMOVE", "minecraft:diamond") == 4
+                && rows.getFirst().get("player_uuid").equals(player.getStringUUID()), "Far shelf keeps actor and coordinates");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void creativeAttackAttributesStorageVehicleDiscard(GameTestHelper helper) throws IOException {
+        var level = helper.getLevel();
+        var player = helper.makeMockServerPlayerInLevel();
+        player.gameMode.changeGameModeForPlayer(net.minecraft.world.level.GameType.CREATIVE);
+        for (Entity vehicle : List.of(EntityTypes.CHEST_MINECART.create(level, EntitySpawnReason.COMMAND),
+                EntityTypes.OAK_CHEST_BOAT.create(level, EntitySpawnReason.COMMAND))) {
+            vehicle.setPos(Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2))));
+            level.addFreshEntity(vehicle);
+            ((Container) vehicle).setItem(0, new ItemStack(Items.DIAMOND, 4));
+            StorageAudit.acknowledge(Storage.entity(vehicle));
+            int start = allRecords(helper).size();
+            vehicle.hurtServer(level, level.damageSources().playerAttack(player), 1);
+            helper.assertTrue(vehicle.isRemoved(), "Creative attack actually removed the vehicle");
+            var rows = allRecords(helper).stream().skip(start)
+                    .filter(row -> row.get("entity_uuid").equals(vehicle.getStringUUID())).toList();
+            helper.assertTrue(rows.size() == 2 && count(rows, "DESTROY_CONTENTS", "minecraft:diamond") == 4
+                    && rows.stream().allMatch(row -> row.get("player_uuid").equals(player.getStringUUID())),
+                    "One creative destruction with contents and actor: " + rows);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void zeroCargoMountMenusRetainIdentity(GameTestHelper helper) throws IOException {
+        var level = helper.getLevel();
+        var player = helper.makeMockServerPlayerInLevel();
+        var horse = EntityTypes.HORSE.create(level, EntitySpawnReason.COMMAND);
+        var nautilus = EntityTypes.NAUTILUS.create(level, EntitySpawnReason.COMMAND);
+        for (Entity mount : List.of(horse, nautilus)) {
+            mount.setPos(Vec3.atCenterOf(helper.absolutePos(new BlockPos(2, 1, 2))));
+            level.addFreshEntity(mount);
+            if (mount == horse) player.openHorseInventory(horse,
+                    ((com.chestlogger.mixin.HorseInventoryAccessor) horse).chestlogger$getInventory());
+            else player.openNautilusInventory(nautilus,
+                    ((com.chestlogger.mixin.NautilusInventoryAccessor) nautilus).chestlogger$getInventory());
+            helper.assertTrue(player.hasContainerOpen(), "Native mount menu opened");
+            player.doCloseContainer();
+            var actions = records(helper, player).stream().filter(row -> row.get("entity_uuid").equals(mount.getStringUUID()))
+                    .map(row -> row.get("action")).toList();
+            helper.assertTrue(actions.equals(List.of("OPEN", "CLOSE")), "Mount access events use entity UUID: " + actions);
+        }
         helper.succeed();
     }
 

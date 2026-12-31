@@ -126,6 +126,24 @@ class AuditTest {
         listener.click(event);
     }
 
+    void offer(Inventory source, Inventory destination, int amount) {
+        var move = mock(InventoryMoveItemEvent.class);
+        when(move.getSource()).thenReturn(source);
+        when(move.getDestination()).thenReturn(destination);
+        when(move.getInitiator()).thenReturn(destination instanceof DoubleChestInventory ? source : destination);
+        var offered = diamonds(amount);
+        when(move.getItem()).thenReturn(offered);
+        listener.move(move);
+    }
+
+    DoubleChestInventory pair(Box left, Box right) {
+        var pair = mock(DoubleChestInventory.class);
+        when(pair.getLeftSide()).thenReturn(left.inventory);
+        when(pair.getRightSide()).thenReturn(right.inventory);
+        when(pair.getSize()).thenReturn(54);
+        return pair;
+    }
+
     @Test void packagedDescriptorAndIsolation() throws Exception {
         var resource = ChestLogger.class.getResource("/plugin.yml");
         assertEquals("jar", resource.getProtocol());
@@ -227,14 +245,6 @@ class AuditTest {
             assertTrue(withdrawals.stream().allMatch(r -> r.get(10).equals("Alex") && r.get(16).equals("-10")));
             assertFalse(actions(rows).contains("STORAGE_REMOVE"));
         }
-    }
-
-    DoubleChestInventory pair(Box left, Box right) {
-        var pair = mock(DoubleChestInventory.class);
-        when(pair.getLeftSide()).thenReturn(left.inventory);
-        when(pair.getRightSide()).thenReturn(right.inventory);
-        when(pair.getSize()).thenReturn(54);
-        return pair;
     }
 
     @Test void doubleSourceKeepsUnpairedLossAndKnownWithdrawal() throws Exception {
@@ -388,6 +398,158 @@ class AuditTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1})
+    void oneItemOfferPreservesTheEntireEarlierWithdrawal(int accepted) throws Exception {
+        var source = new Box(1, Material.CHEST, diamonds(64));
+        var hopper = new Box(2, Material.HOPPER, diamonds(63));
+        open(source.inventory);
+        click(source.inventory, diamonds(64));
+        source.set(diamonds(1)); // temporary event-time stack size
+        offer(source.inventory, hopper.inventory, 1);
+        source.set(diamonds(32 - accepted));
+        hopper.set(diamonds(63 + accepted));
+        tick();
+        var rows = rows();
+        assertEquals(accepted == 0 ? List.of("OPEN", "REMOVE")
+                : List.of("OPEN", "HOPPER_REMOVE", "HOPPER_ADD", "REMOVE"), actions(rows));
+        assertEquals("Alex", rows.getLast().get(10));
+        assertEquals("-32", rows.getLast().get(16));
+    }
+
+    @Test void partialRepeatedOffersChargeOnlyTheAcceptedAmountsBeforeTheNextClick() throws Exception {
+        var source = new Box(1, Material.CHEST, diamonds(64));
+        var hopper = new Box(2, Material.HOPPER, diamonds(61));
+        open(source.inventory);
+        click(source.inventory, diamonds(64));
+        offer(source.inventory, hopper.inventory, 4);
+        hopper.set(diamonds(63));
+        offer(source.inventory, hopper.inventory, 1);
+        hopper.set(diamonds(64));
+        offer(source.inventory, hopper.inventory, 1); // failed
+        source.set(diamonds(29));
+        click(source.inventory, diamonds(29)); // finish the source before the last destination
+        source.set(diamonds(26));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "HOPPER_REMOVE", "HOPPER_ADD", "HOPPER_REMOVE",
+                "HOPPER_ADD", "REMOVE", "REMOVE"), actions(rows));
+        assertEquals(List.of("-2", "2", "-1", "1", "-32", "-3"),
+                rows.stream().skip(1).map(row -> row.get(16)).toList());
+        assertTrue(rows.subList(1, 5).stream().allMatch(row -> row.get(10).isEmpty()));
+        assertTrue(rows.subList(5, 7).stream().allMatch(row -> row.get(10).equals("Alex")));
+    }
+
+    @Test void chainedHoppersReconcileThroughAnUnchangedMiddleInventory() throws Exception {
+        var source = new Box(1, Material.CHEST, diamonds(64));
+        var middle = new Box(2, Material.HOPPER);
+        var last = new Box(3, Material.HOPPER);
+        open(source.inventory);
+        click(source.inventory, diamonds(64));
+        offer(source.inventory, middle.inventory, 1);
+        source.set(diamonds(31));
+        offer(middle.inventory, last.inventory, 1);
+        last.set(diamonds(1));
+        tick();
+        var rows = rows();
+        assertEquals(6, rows.size());
+        assertEquals(List.of("1", "2"), rows.stream().filter(row -> row.get(12).equals("HOPPER_REMOVE"))
+                .map(row -> row.get(7)).sorted().toList());
+        assertEquals(List.of("2", "3"), rows.stream().filter(row -> row.get(12).equals("HOPPER_ADD"))
+                .map(row -> row.get(7)).sorted().toList());
+        assertEquals(List.of("-32"), rows.stream().filter(row -> row.get(10).equals("Alex"))
+                .skip(1).map(row -> row.get(16)).toList());
+    }
+
+    @Test void doubleSourceDoesNotGuessAHopperEndpointOrBlameThePlayerForTheOtherHalf() throws Exception {
+        var left = new Box(1, Material.CHEST, diamonds(64));
+        var right = new Box(2, Material.CHEST, diamonds(10));
+        var pair = pair(left, right);
+        var hopper = new Box(3, Material.HOPPER);
+        open(pair);
+        click(pair, diamonds(64));
+        offer(pair, hopper.inventory, 1);
+        left.set(diamonds(32));
+        right.set(diamonds(9));
+        hopper.set(diamonds(1));
+        Collections.reverse(tasks);
+        tick();
+        var rows = rows();
+        assertEquals(5, rows.size());
+        assertEquals(List.of("1:Alex:REMOVE:-32", "2::STORAGE_REMOVE:-1", "3::STORAGE_ADD:1"),
+                rows.stream().skip(2).map(row -> String.join(":", row.get(7), row.get(10), row.get(12), row.get(16)))
+                        .sorted().toList());
+    }
+
+    @Test void sameHalfWithdrawalAndHopperLossStaySeparateAcrossDoubleSource() throws Exception {
+        var left = new Box(1, Material.CHEST, diamonds(64));
+        var right = new Box(2, Material.CHEST, diamonds(10));
+        var pair = pair(left, right);
+        var hopper = new Box(3, Material.HOPPER);
+        open(pair);
+        click(pair, diamonds(64));
+        offer(pair, hopper.inventory, 4);
+        left.set(diamonds(31));
+        hopper.set(diamonds(1));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "OPEN", "STORAGE_ADD", "REMOVE", "STORAGE_REMOVE"), actions(rows));
+        assertEquals(List.of("1", "-32", "-1"), rows.stream().skip(2).map(row -> row.get(16)).toList());
+        assertEquals("Alex", rows.get(3).get(10));
+        assertEquals("", rows.get(4).get(10));
+    }
+
+    @Test void doubleDestinationSpendsOneSharedBudgetAndDoesNotInventAWithdrawal() throws Exception {
+        var source = new Box(1, Material.HOPPER, diamonds(64));
+        var left = new Box(2, Material.CHEST, diamonds(63));
+        var right = new Box(3, Material.CHEST);
+        var pair = pair(left, right);
+        open(source.inventory);
+        click(source.inventory, diamonds(64)); // no actual click result
+        offer(source.inventory, pair, 3);
+        source.set(diamonds(61));
+        left.set(diamonds(64));
+        right.set(diamonds(4)); // two beyond the offer
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "HOPPER_REMOVE", "HOPPER_ADD", "HOPPER_REMOVE",
+                "HOPPER_ADD", "STORAGE_ADD"), actions(rows));
+        assertEquals(List.of("-1", "1", "-2", "2", "2"), rows.stream().skip(1).map(row -> row.get(16)).toList());
+        assertTrue(rows.stream().skip(1).allMatch(row -> row.get(10).isEmpty()));
+    }
+
+    @Test void automationKeepsOnlyTheUnpairedLossAndNeverClaimsAPlayer() throws Exception {
+        var source = new Box(1, Material.FURNACE, diamonds(10));
+        var hopper = new Box(2, Material.HOPPER);
+        open(source.inventory);
+        var burn = mock(FurnaceBurnEvent.class);
+        when(burn.getBlock()).thenReturn(source.block);
+        listener.fuel(burn);
+        offer(source.inventory, hopper.inventory, 4);
+        source.set(diamonds(7)); // one fuel and two transferred
+        hopper.set(diamonds(2));
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "HOPPER_REMOVE", "HOPPER_ADD", "STORAGE_REMOVE"), actions(rows));
+        assertEquals("-1", rows.getLast().get(16));
+        assertTrue(rows.stream().skip(1).allMatch(row -> row.get(10).isEmpty()));
+    }
+
+    @Test void unreadableDestinationDoesNotTurnAutomationIntoAWithdrawal() throws Exception {
+        var source = new Box(1, Material.CHEST, diamonds(64));
+        var hopper = new Box(2, Material.HOPPER);
+        open(source.inventory);
+        click(source.inventory, diamonds(64));
+        offer(source.inventory, hopper.inventory, 1);
+        source.set(diamonds(63));
+        when(hopper.holder.getType()).thenReturn(Material.BARREL);
+        tick();
+        var rows = rows();
+        assertEquals(List.of("OPEN", "STORAGE_REMOVE"), actions(rows));
+        assertEquals("-1", rows.getLast().get(16));
+        assertEquals("", rows.getLast().get(10));
+    }
+
     @Test void placementMiningAndExplosionPreservePhysicalContents() throws Exception {
         var box = new Box(10, Material.CHEST, diamonds(13), diamonds(2));
         var place = mock(BlockPlaceEvent.class);
@@ -432,17 +594,9 @@ class AuditTest {
         var source = new Box(6, Material.HOPPER, diamonds(3));
         var left = new Box(7, Material.CHEST, diamonds(63));
         var right = new Box(8, Material.CHEST);
-        var pair = mock(DoubleChestInventory.class);
-        when(pair.getLeftSide()).thenReturn(left.inventory);
-        when(pair.getRightSide()).thenReturn(right.inventory);
+        var pair = pair(left, right);
         open(pair);
-        var move = mock(InventoryMoveItemEvent.class);
-        when(move.getSource()).thenReturn(source.inventory);
-        when(move.getInitiator()).thenReturn(source.inventory);
-        when(move.getDestination()).thenReturn(pair);
-        var stack = diamonds(3);
-        when(move.getItem()).thenReturn(stack);
-        listener.move(move);
+        offer(source.inventory, pair, 3);
         left.set(diamonds(64));
         right.set(diamonds(4));
         tick();

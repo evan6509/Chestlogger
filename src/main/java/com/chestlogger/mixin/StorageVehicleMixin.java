@@ -2,6 +2,7 @@ package com.chestlogger.mixin;
 
 import com.chestlogger.Storage;
 import com.chestlogger.StorageAudit;
+import com.chestlogger.ChestLoggerCsv;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
@@ -17,7 +18,7 @@ public abstract class StorageVehicleMixin {
     @WrapMethod(method = "remove")
     private void chestlogger$removed(Entity.RemovalReason reason, Operation<Void> original) {
         var entity = (Entity) (Object) this;
-        if (!reason.shouldDestroy() || !StorageAudit.onServerThread() || entity.level().isClientSide() || entity.isRemoved()) {
+        if (!ChestLoggerCsv.isLogging() || entity.level().isClientSide() || entity.isRemoved() || !reason.shouldDestroy()) {
             original.call(reason);
             return;
         }
@@ -28,6 +29,7 @@ public abstract class StorageVehicleMixin {
     }
     @WrapMethod(method = "destroy")
     private void chestlogger$destroyed(ServerLevel level, DamageSource source, Operation<Void> original) {
+        if (!ChestLoggerCsv.isLogging()) { original.call(level, source); return; }
         var storage = Storage.entity((Entity) (Object) this);
         try (var scope = StorageAudit.scope(source.getEntity() instanceof ServerPlayer player ? player : null, "DESTROY", storage)) {
             original.call(level, source);

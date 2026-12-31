@@ -79,7 +79,10 @@ def verify_names(expected, actual):
 
 
 def verify_downloads(assets, downloaded):
-    verify_names({asset.name for asset in assets}, {path.name for path in Path(downloaded).iterdir()})
+    expected = {asset.name for asset in assets}
+    actual = {path.name for path in Path(downloaded).iterdir()}
+    if actual != expected:
+        raise ValueError(f"Expected release assets {sorted(expected)}; downloaded {sorted(actual)}")
     for asset in assets:
         if (Path(downloaded) / asset.name).read_bytes() != asset.read_bytes():
             raise ValueError(f"Downloaded release asset differs from the build: {asset.name}")
@@ -103,11 +106,13 @@ def main():
     existing = matches[0] if matches else None
     validate_target(existing, tag_commit(tag), commit)
     required = {jar.name for jar in jars} | {"CHANGELOG.md", "SHA256SUMS"}
-    if existing is not None:
-        names = {asset["name"] for asset in existing.get("assets", [])}
-        if names - required:
-            raise ValueError(f"Unexpected release assets: {sorted(names - required)}")
+    if existing is not None and existing["draft"]:
+        # Refuse before --clobber or any draft edit, including for incomplete uploads.
+        unexpected = {asset["name"] for asset in existing["assets"]} - required
+        if unexpected:
+            raise ValueError(f"Unexpected draft assets {sorted(unexpected)}; leaving the draft unchanged")
     if existing is not None and not existing["draft"]:
+        verify_names(required, {asset["name"] for asset in existing["assets"]})
         uploaded = {asset["name"] for asset in existing["assets"] if asset["state"] == "uploaded"}
         verify_names(required, uploaded)
         print(f"Already published: {existing['html_url']}")

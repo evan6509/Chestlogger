@@ -229,6 +229,44 @@ public final class StorageAuditRegressionGameTests {
         helper.succeed();
     }
 
+    @GameTest
+    public void loosePickupPreservesConcurrentDestinationChanges(GameTestHelper helper) throws IOException {
+        for (int room : new int[]{1, 3}) {
+            var pos = new BlockPos(room, 1, 2);
+            helper.setBlock(pos, Blocks.HOPPER);
+            var hopper = new net.minecraft.world.level.block.entity.HopperBlockEntity(
+                    helper.absolutePos(pos), Blocks.HOPPER.defaultBlockState()) {
+                boolean armed;
+                @Override public void setChanged() {
+                    super.setChanged();
+                    if (armed) {
+                        armed = false;
+                        getItem(1).shrink(2);
+                    }
+                }
+            };
+            helper.getLevel().setBlockEntity(hopper);
+            hopper.setItem(0, new ItemStack(Items.DIAMOND, 64 - room));
+            for (int i = 1; i < 5; i++) hopper.setItem(i, new ItemStack(Items.DIRT, 64));
+            StorageAudit.acknowledge(Storage.block(hopper));
+            var center = Vec3.atCenterOf(hopper.getBlockPos());
+            var item = new ItemEntity(helper.getLevel(), center.x, center.y, center.z, new ItemStack(Items.DIAMOND, 3));
+            helper.getLevel().addFreshEntity(item);
+            int start = allRecords(helper).size();
+            hopper.armed = true;
+            boolean complete = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(hopper, item);
+            helper.assertTrue(complete == (room == 3) && !hopper.armed
+                    && hopper.getItem(0).getCount() == 64, "Actual partial or complete loose pickup");
+            StorageAudit.observe(Storage.block(hopper));
+            var all = allRecords(helper);
+            var rows = all.subList(start, all.size());
+            assertSingleTransfer(helper, rows, "minecraft:diamond", room);
+            helper.assertTrue(rows.size() == 3 && count(rows, "STORAGE_REMOVE", "minecraft:dirt") == 2,
+                    "Unrelated silent edit logged once: " + rows);
+        }
+        helper.succeed();
+    }
+
     private static void assertSingleTransfer(GameTestHelper helper, List<Map<String, String>> rows, String item, int quantity) {
         var transfers = rows.stream().filter(r -> r.get("action").startsWith("HOPPER_")).toList();
         helper.assertTrue(transfers.size() == 2 && count(transfers, "HOPPER_REMOVE", item) == quantity
@@ -349,5 +387,188 @@ public final class StorageAuditRegressionGameTests {
             collections.forEach(Collection::addAll);
             log.set(null, previousLog);
         }
+    }
+
+    @GameTest
+    public void hopperMergeLeavesUnusedHalfUnopened(GameTestHelper helper) throws IOException {
+        checkDoubleChestPush(helper, false, false);
+    }
+
+    @GameTest
+    public void hopperPushIntoTwoPendingHalvesOpensOnlyTheFirst(GameTestHelper helper) throws IOException {
+        checkDoubleChestPush(helper, true, false);
+    }
+
+    @GameTest
+    public void hopperPushCountsNewlyUnpackedSecondHalf(GameTestHelper helper) throws IOException {
+        checkDoubleChestPush(helper, false, true);
+    }
+
+    private static void placeHopperDoubleChest(GameTestHelper helper, BlockPos left) {
+        var state = Blocks.CHEST.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.ChestBlock.FACING, Direction.NORTH);
+        helper.setBlock(left, state.setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                net.minecraft.world.level.block.state.properties.ChestType.LEFT));
+        helper.setBlock(left.east(), state.setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+                net.minecraft.world.level.block.state.properties.ChestType.RIGHT));
+    }
+
+    private static void checkDoubleChestPush(GameTestHelper helper, boolean bothPending, boolean intoSecond)
+            throws IOException {
+        BlockPos pos = new BlockPos(2, 1, 2);
+        placeHopperDoubleChest(helper, pos.east());
+        helper.setBlock(pos, Blocks.HOPPER.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.HopperBlock.FACING, Direction.EAST));
+        var hopper = helper.getBlockEntity(pos, net.minecraft.world.level.block.entity.HopperBlockEntity.class);
+        // Vanilla orders a north-facing pair RIGHT first, even when pushing into LEFT.
+        var first = helper.getBlockEntity(pos.east().east(), ChestBlockEntity.class);
+        var second = helper.getBlockEntity(pos.east(), ChestBlockEntity.class);
+        var combined = net.minecraft.world.level.block.entity.HopperBlockEntity.getContainerAt(
+                helper.getLevel(), second.getBlockPos());
+        helper.assertTrue(combined instanceof net.minecraft.world.CompoundContainer
+                && Containers.atSlot(combined, 0).owner == first, "Hopper addresses a physical double chest");
+        if (bothPending) {
+            first.setLootTable(BuiltInLootTables.VILLAGE_CARTOGRAPHER);
+            first.setLootTableSeed(12345L);
+        } else if (intoSecond) {
+            // Non-full, incompatible slots let isFullContainer stop before the pending half.
+            for (int i = 0; i < first.getContainerSize(); i++) first.setItem(i, new ItemStack(Items.DIRT, 63));
+        } else {
+            first.setItem(0, new ItemStack(Items.DIAMOND, 6));
+        }
+        second.setLootTable(BuiltInLootTables.VILLAGE_CARTOGRAPHER);
+        second.setLootTableSeed(67890L);
+        hopper.setItem(0, new ItemStack(Items.DIAMOND, 2));
+        for (var block : List.of(first, second, hopper)) StorageAudit.acknowledge(Storage.block(block));
+        int start = allRecords(helper).size();
+        hopper.getItem(0).shrink(1);
+        net.minecraft.world.level.block.entity.HopperBlockEntity.pushItemsTick(helper.getLevel(),
+                hopper.getBlockPos(), hopper.getBlockState(), hopper);
+        for (var block : List.of(first, second, hopper)) StorageAudit.observe(Storage.block(block));
+        helper.assertTrue(hopper.isEmpty() && first.getLootTable() == null, "Vanilla pushed one diamond");
+        helper.assertTrue(intoSecond ? second.getLootTable() == null
+                        : second.getLootTable() == BuiltInLootTables.VILLAGE_CARTOGRAPHER
+                        && second.getLootTableSeed() == 67890L,
+                "Only a visited half may generate its loot");
+        var target = intoSecond ? second : first;
+        helper.assertTrue(target.countItem(Items.DIAMOND) == (bothPending || intoSecond ? 1 : 7),
+                "The receiving half contains exactly the expected diamonds");
+        var log = allRecords(helper);
+        var rows = log.subList(start, log.size());
+        assertSingleTransfer(helper, rows, "minecraft:diamond", 1);
+        helper.assertTrue(rows.size() == 3 && count(at(rows, hopper.getBlockPos()), "STORAGE_REMOVE", "minecraft:diamond") == 1
+                        && count(at(rows, target.getBlockPos()), "HOPPER_ADD", "minecraft:diamond") == 1,
+                "One pending edit and one transfer to the actual receiver, with no loot or duplicate rows");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void incompatibleDoubleChestPullBoundsReadsAndSettlesBothEnds(GameTestHelper helper) throws Exception {
+        var pos = new BlockPos(2, 2, 2);
+        placeHopperDoubleChest(helper, pos);
+        helper.setBlock(pos.below(), Blocks.HOPPER);
+        class CountingChest extends ChestBlockEntity {
+            int reads;
+            int extractions;
+            CountingChest(BlockPos absolute) { super(absolute, helper.getLevel().getBlockState(absolute)); }
+            @Override public ItemStack getItem(int slot) { reads++; return super.getItem(slot); }
+            @Override public ItemStack removeItem(int slot, int amount) {
+                extractions++;
+                return super.removeItem(slot, amount);
+            }
+        }
+        var left = new CountingChest(helper.absolutePos(pos));
+        var right = new CountingChest(helper.absolutePos(pos.east()));
+        var hopper = new net.minecraft.world.level.block.entity.HopperBlockEntity(
+                helper.absolutePos(pos.below()), Blocks.HOPPER.defaultBlockState()) {
+            int reads;
+            @Override public ItemStack getItem(int slot) { reads++; return super.getItem(slot); }
+        };
+        for (var chest : List.of(left, right)) {
+            for (int i = 0; i < 27; i++) chest.setItem(i, new ItemStack(Items.DIRT, 8));
+            helper.getLevel().setBlockEntity(chest);
+        }
+        for (int i = 0; i < 5; i++) hopper.setItem(i, new ItemStack(Items.DIAMOND, 8));
+        helper.getLevel().setBlockEntity(hopper);
+        for (var block : List.of(left, right, hopper)) StorageAudit.acknowledge(Storage.block(block));
+        try (var state = new AuditState()) {
+            state.useLog(null);
+            left.reads = right.reads = hopper.reads = 0;
+            helper.assertFalse(net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(
+                    helper.getLevel(), hopper), "Disabled logging leaves the failed pull alone");
+            helper.assertTrue(left.reads + right.reads == 54 && hopper.reads == 54 * 5,
+                    "Disabled logging adds no reads to the vanilla slot loop");
+        }
+        int start = allRecords(helper).size();
+        left.getItem(0).shrink(2);
+        right.getItem(0).shrink(3);
+        hopper.getItem(0).shrink(4);
+        left.reads = right.reads = hopper.reads = left.extractions = right.extractions = 0;
+        helper.assertFalse(net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(
+                helper.getLevel(), hopper), "All incompatible insertions failed");
+        helper.assertTrue(left.extractions == 27 && right.extractions == 27, "All 54 real extractions ran");
+        // The changed first slot costs one extra cache comparison per inventory.
+        helper.assertTrue(left.reads + right.reads <= 54 + 54 + 2 && hopper.reads <= 54 * 5 + 5 + 1,
+                "At most one audit pass per inventory, reads were " + (left.reads + right.reads) + " / " + hopper.reads);
+        helper.assertTrue(left.countItem(Items.DIRT) == 214 && right.countItem(Items.DIRT) == 213
+                        && hopper.countItem(Items.DIAMOND) == 36, "Every rejected extraction rolled back");
+        var log = allRecords(helper);
+        var rows = log.subList(start, log.size());
+        helper.assertTrue(rows.size() == 3 && count(at(rows, left.getBlockPos()), "STORAGE_REMOVE", "minecraft:dirt") == 2
+                        && count(at(rows, right.getBlockPos()), "STORAGE_REMOVE", "minecraft:dirt") == 3
+                        && count(at(rows, hopper.getBlockPos()), "STORAGE_REMOVE", "minecraft:diamond") == 4,
+                "The failed pull settled earlier edits at both ends with no transfer rows");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void hopperRetryPreservesSilentEditsToTransferredItem(GameTestHelper helper) throws IOException {
+        var pos = new BlockPos(2, 2, 2);
+        helper.setBlock(pos, Blocks.CHEST);
+        helper.setBlock(pos.below(), Blocks.HOPPER);
+        var chest = helper.getBlockEntity(pos, ChestBlockEntity.class);
+        var hopper = new net.minecraft.world.level.block.entity.HopperBlockEntity(
+                helper.absolutePos(pos.below()), Blocks.HOPPER.defaultBlockState()) {
+            boolean changed;
+            boolean changedDuringWrite;
+            @Override public void setChanged() {
+                super.setChanged();
+                if (changed && !changedDuringWrite) {
+                    changedDuringWrite = true;
+                    getItem(4).shrink(1);
+                }
+            }
+            @Override public boolean canPlaceItem(int slot, ItemStack stack) {
+                if (!changed && slot == 4 && stack.is(Items.DIRT)) {
+                    changed = true;
+                    chest.getItem(1).shrink(2);
+                    getItem(0).shrink(3);
+                }
+                return super.canPlaceItem(slot, stack);
+            }
+        };
+        helper.getLevel().setBlockEntity(hopper);
+        chest.setItem(0, new ItemStack(Items.DIRT, 1));
+        chest.setItem(1, new ItemStack(Items.DIAMOND, 8));
+        for (int i = 0; i < 4; i++) hopper.setItem(i, new ItemStack(Items.DIAMOND, 8));
+        hopper.setItem(4, new ItemStack(Items.GOLD_INGOT, 8));
+        StorageAudit.acknowledge(Storage.block(chest));
+        StorageAudit.acknowledge(Storage.block(hopper));
+        int start = allRecords(helper).size();
+        helper.assertTrue(net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(
+                helper.getLevel(), hopper), "A retry succeeded");
+        helper.assertTrue(hopper.changed && hopper.changedDuringWrite && chest.getItem(0).is(Items.DIRT)
+                        && chest.getItem(1).getCount() == 5 && hopper.getItem(0).getCount() == 6,
+                "The rejected last item was restored and one diamond actually moved after both edits");
+        StorageAudit.observe(Storage.block(chest));
+        StorageAudit.observe(Storage.block(hopper));
+        var log = allRecords(helper);
+        var rows = log.subList(start, log.size());
+        assertSingleTransfer(helper, rows, "minecraft:diamond", 1);
+        helper.assertTrue(rows.size() == 5 && count(at(rows, chest.getBlockPos()), "STORAGE_REMOVE", "minecraft:diamond") == 2
+                        && count(at(rows, hopper.getBlockPos()), "STORAGE_REMOVE", "minecraft:diamond") == 3
+                        && count(at(rows, hopper.getBlockPos()), "STORAGE_REMOVE", "minecraft:gold_ingot") == 1,
+                "Silent edits during retries and the write survive acknowledgment");
+        helper.succeed();
     }
 }

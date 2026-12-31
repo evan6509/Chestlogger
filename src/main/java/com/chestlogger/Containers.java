@@ -17,33 +17,29 @@ public final class Containers {
     private Containers() { }
 
     public static List<Storage> inMenu(AbstractContainerMenu menu, ServerPlayer player) {
-        return inMenu(menu, player, true);
-    }
-
-    static List<Storage> inMenu(AbstractContainerMenu menu, ServerPlayer player, boolean register) {
-        if (register && !player.isRemoved() && StorageAudit.find(player.getEnderChestInventory()) == null) StorageAudit.track(Storage.ender(player));
+        if (player.isRemoved()) return List.of();
+        if (StorageAudit.find(player.getEnderChestInventory()) == null) StorageAudit.track(Storage.ender(player));
         // Inspect every slot on every action. Mods can replace a slot without resizing the menu.
         var found = new ArrayList<Storage>();
         Container previous = null;
         for (var slot : menu.slots) {
             if (slot.container == previous) continue;
             previous = slot.container;
-            collectMenu(previous, found, register);
+            collectMenu(previous, found);
         }
         return found.isEmpty() ? List.of() : List.copyOf(found);
     }
 
-    private static void collectMenu(Container container, List<Storage> found, boolean register) {
+    private static void collectMenu(Container container, List<Storage> found) {
         if (container instanceof CompoundContainer combined) {
             var accessor = (CompoundContainerAccessor) combined;
-            collectMenu(accessor.chestlogger$getFirst(), found, register);
-            collectMenu(accessor.chestlogger$getSecond(), found, register);
+            collectMenu(accessor.chestlogger$getFirst(), found);
+            collectMenu(accessor.chestlogger$getSecond(), found);
             return;
         }
         var storage = StorageAudit.find(container);
         if (storage == null && (container instanceof BlockEntity || container instanceof Entity)) {
-            storage = register ? resolve(container)
-                    : container instanceof BlockEntity block ? Storage.block(block) : Storage.entity((Entity) container);
+            storage = resolve(container);
         }
         // Usually zero, one or two owners. Keep physical order even for interleaved slots.
         if (storage != null && !found.contains(storage)) found.add(storage);

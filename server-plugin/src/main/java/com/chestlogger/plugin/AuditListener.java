@@ -80,18 +80,7 @@ final class AuditListener implements Listener, AutoCloseable {
         if (!(event.getWhoClicked() instanceof Player player) || !platform.owns(player)) return;
         var targets = menus.get(player.getUniqueId());
         if (targets == null) return;
-        var action = Action.click(event, player);
-        if (action == null) return;
-        int slot = event.getRawSlot();
-        if (event.getInventory() instanceof DoubleChestInventory chest && slot >= 0 && slot < chest.getSize()
-                && event.getAction() != InventoryAction.COLLECT_TO_CURSOR) {
-            var side = slot < chest.getLeftSide().getSize() ? chest.getLeftSide() : chest.getRightSide();
-            var selected = Storage.resolve(platform, side);
-            for (var target : targets) {
-                boolean direct = selected.stream().anyMatch(s -> s.site().equals(target.site()));
-                changes.observe(List.of(target), direct ? action : new Action(null, null, null, null));
-            }
-        } else changes.observe(targets, action);
+        changes.observe(targets, Action.click(event, player, platform));
     }
 
     @EventHandler(priority = MONITOR, ignoreCancelled = true)
@@ -123,8 +112,13 @@ final class AuditListener implements Listener, AutoCloseable {
         var initiator = event.getInitiator() == event.getSource() ? sources : destinations;
         if (hopper(initiator)) {
             // A double source does not expose the slot or physical half that supplied the item.
-            if (event.getSource() instanceof DoubleChestInventory && sources.size() != 2) return;
-            changes.transfer(sources, destinations, event.getItem());
+            if (event.getSource() instanceof DoubleChestInventory && sources.size() != 2) {
+                // Keep the unresolved loss out of any pending player claim on the visible half.
+                changes.transfer(sources, List.of(), event.getItem());
+                return;
+            }
+            changes.transfer(sources, destinations, event.getItem(),
+                    event.getDestination() instanceof DoubleChestInventory && destinations.size() != 2);
         } else if (initiator.size() == 1 && initiator.getFirst().site().type().equals("minecraft:dropper")) {
             var automatic = new Action(null, null, null, null);
             changes.observe(sources, automatic);

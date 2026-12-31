@@ -2,6 +2,7 @@ package com.chestlogger.mixin;
 
 import com.chestlogger.Storage;
 import com.chestlogger.StorageAudit;
+import com.chestlogger.ChestLoggerCsv;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.BlockPos;
@@ -14,7 +15,7 @@ public abstract class StorageBlockMixin {
     @WrapMethod(method = "setBlockState")
     private BlockState chestlogger$removed(BlockPos pos, BlockState state, int flags, Operation<BlockState> original) {
         var chunk = (LevelChunk) (Object) this;
-        if (!StorageAudit.onServerThread()) return original.call(pos, state, flags);
+        if (!ChestLoggerCsv.isLogging() || chunk.getLevel().isClientSide()) return original.call(pos, state, flags);
         var oldState = chunk.getBlockState(pos);
         if (!oldState.hasBlockEntity() || oldState.shouldChangedStateKeepBlockEntity(state)) return original.call(pos, state, flags);
         var entity = chunk.getBlockEntity(pos);
